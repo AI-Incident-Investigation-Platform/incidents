@@ -21,6 +21,34 @@ from src.core.db.models import (
 from src.worker.alerts.service import AlertWorker
 
 
+def _alert_command(
+    project_id, environment_id, token_id, receipt_id, source_event_id, now
+) -> MessageV1:
+    return MessageV1.command(
+        "alert.received",
+        "ingest",
+        {
+            "receipt_id": str(receipt_id),
+            "token_id": str(token_id),
+            "environment_id": str(environment_id),
+            "format": "aiip",
+            "payload": {
+                "source": "prometheus",
+                "source_event_id": source_event_id,
+                "project_id": str(project_id),
+                "environment_id": str(environment_id),
+                "service_ids": [],
+                "severity": "high",
+                "title": "CPU high",
+                "started_at": now.isoformat(),
+                "labels": {"alertname": "CPUHigh"},
+            },
+            "received_at": now.isoformat(),
+        },
+        project_id=project_id,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-ALT-003")
 async def test_alert_deduplication_and_new_episode() -> None:
@@ -201,6 +229,102 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                 assert len(second_page["items"]) == 1
                 assert second_page["next_cursor"] is None
                 assert first_page["items"][0]["id"] != second_page["items"][0]["id"]
+            finally:
+                await transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-ALT-008")
+async def test_expired_receipt_can_be_processed_by_fresh_delivery() -> None:
+    url = os.environ.get("AIIP_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("AIIP_TEST_DATABASE_URL is required")
+    if not urlparse(url).path.lstrip("/").startswith("incidents_test"):
+        raise RuntimeError("Integration test requires an incidents_test database")
+    engine = create_async_engine(url)
+    project_id, environment_id, token_id, receipt_id = (uuid7() for _ in range(4))
+    now = datetime.now(UTC)
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                sessions = async_sessionmaker(
+                    bind=connection, join_transaction_mode="create_savepoint"
+                )
+                worker = AlertWorker(sessions)
+                command = _alert_command(
+                    project_id, environment_id, token_id, receipt_id, "event-1", now
+                )
+                expired = command.model_copy(update={"expires_at": now - timedelta(seconds=1)})
+                await worker.handle(expired, 1)
+                async with sessions() as session:
+                    receipt = await session.get(IngestReceipt, receipt_id)
+                    assert receipt is not None and receipt.reason == "expired"
+                await worker.handle(
+                    _alert_command(
+                        project_id, environment_id, token_id, receipt_id, "event-1", now
+                    ),
+                    1,
+                )
+                async with sessions() as session:
+                    receipt = await session.get(IngestReceipt, receipt_id)
+                    assert receipt is not None and receipt.status == "accepted"
+                    assert receipt.reason is None
+                    assert receipt.incident_id is not None
+            finally:
+                await transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-ALT-009")
+async def test_resolved_incident_does_not_continue_correlation_slot() -> None:
+    url = os.environ.get("AIIP_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("AIIP_TEST_DATABASE_URL is required")
+    if not urlparse(url).path.lstrip("/").startswith("incidents_test"):
+        raise RuntimeError("Integration test requires an incidents_test database")
+    engine = create_async_engine(url)
+    project_id, environment_id, token_id = (uuid7() for _ in range(3))
+    now = datetime.now(UTC)
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                sessions = async_sessionmaker(
+                    bind=connection, join_transaction_mode="create_savepoint"
+                )
+                worker = AlertWorker(sessions)
+                first_id, next_id = uuid7(), uuid7()
+                await worker.handle(
+                    _alert_command(project_id, environment_id, token_id, first_id, "one", now),
+                    1,
+                )
+                async with sessions.begin() as session:
+                    first = await session.get(IngestReceipt, first_id)
+                    assert first is not None and first.incident_id is not None
+                    incident = await session.get(Incident, first.incident_id)
+                    assert incident is not None
+                    incident.status = "resolved"
+                await worker.handle(
+                    _alert_command(project_id, environment_id, token_id, next_id, "two", now),
+                    1,
+                )
+                async with sessions() as session:
+                    first = await session.get(IngestReceipt, first_id)
+                    later = await session.get(IngestReceipt, next_id)
+                    slot = await session.scalar(
+                        select(CorrelationSlot).where(CorrelationSlot.project_id == project_id)
+                    )
+                    assert first is not None and later is not None and slot is not None
+                    assert later.status == "accepted"
+                    assert later.incident_id != first.incident_id
+                    assert slot.incident_id == later.incident_id
+                    original = await session.get(Incident, first.incident_id)
+                    assert original is not None and original.status == "resolved"
             finally:
                 await transaction.rollback()
     finally:

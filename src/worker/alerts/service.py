@@ -54,17 +54,29 @@ class AlertWorker:
             await repo.lock_project(message.project_id)
             if await repo.tombstone(message.project_id) is not None:
                 return
-            if await repo.receipt(receipt_id) is not None:
-                return
-            receipt = IngestReceipt(
-                id=receipt_id,
-                project_id=message.project_id,
-                token_id=token_id,
-                kind="alert",
-                status="queued",
-                received_at=received_at,
-            )
-            session.add(receipt)
+            receipt = await repo.receipt(receipt_id)
+            if receipt is not None:
+                if receipt.project_id != message.project_id:
+                    return
+                if receipt.status != "rejected" or receipt.reason != "expired":
+                    return
+                receipt.token_id = token_id
+                receipt.received_at = received_at
+                receipt.status = "queued"
+                receipt.reason = None
+                receipt.resource_id = None
+                receipt.incident_id = None
+                receipt.processed_at = None
+            else:
+                receipt = IngestReceipt(
+                    id=receipt_id,
+                    project_id=message.project_id,
+                    token_id=token_id,
+                    kind="alert",
+                    status="queued",
+                    received_at=received_at,
+                )
+                session.add(receipt)
             if message.expires_at and now > message.expires_at:
                 self._reject(receipt, "expired", now)
                 return
@@ -92,11 +104,14 @@ class AlertWorker:
             correlation = rule.get("correlation", {}) if rule else {}
             key = correlation_key(alert, correlation.get("keys") if rule else None)
             slot = await repo.slot(message.project_id, key)
+            incident = None
             if slot is not None and same_episode(slot.episode_until, now):
                 incident_id = slot.incident_id
                 incident = await IncidentRepository(session).get(incident_id, lock=True)
                 assert incident is not None
-            else:
+                if incident.status == "resolved":
+                    incident = None
+            if incident is None:
                 hourly_limit = snapshot.get("budgets", {}).get("max_incidents_per_hour")
                 if hourly_limit is not None and not await repo.consume_quota(
                     message.project_id, now.date(), int(hourly_limit), f"incidents:{now.hour:02d}"
