@@ -40,7 +40,7 @@
 | POST | `/internal/v1/ai/events` | Событие расследования от AI |
 | POST | `/internal/v1/ai/results` | Терминальный результат от AI |
 | GET | `/internal/v1/ai/incidents/{id}/context` | Инцидент, связанные сервисы и выкатки в окне от −30 до +5 минут от `detected_at`. Нужен токен `ai-backend` с правом `incidents.ai.context` |
-| GET | `/internal/v1/investigations/{id}/report` | Данные отчёта для content-pdf |
+| GET | `/internal/v1/investigations/{id}/report` | Данные отчёта для content-pdf. Нужен служебный токен с `aud=incidents` и правом `incidents.reports.read` |
 
 Внутренние маршруты требуют служебный bearer-токен. Они доступны только
 через кластерный Service; Ingress их не публикует.

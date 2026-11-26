@@ -161,11 +161,8 @@ class CallbackService:
                 actor=Actor(kind="service", id="ai-backend"),
             )
             await self._outbox.add(
-                session, event, Destination.event("incidents", "investigation.event")
-            )
-            await self._outbox.add(
                 session,
-                event.model_copy(update={"message_id": UUID(int=body.event_id.int ^ 1)}),
+                event,
                 Destination.live("incidents", live_investigation(run.project_id, run.id)),
             )
             return CallbackAck(accepted=True, deduplicated=False)

@@ -34,6 +34,8 @@ def create_app(
     callbacks: CallbackService | None = None,
     service_verifier: ServiceTokenVerifier | None = None,
     reports: ReportService | None = None,
+    *,
+    report_verifier: ServiceTokenVerifier | None = None,
 ) -> FastAPI:
     app = FastAPI(title="AIIP incidents")
     app.include_router(build_router(service, authenticate))
@@ -45,8 +47,8 @@ def create_app(
         app.include_router(build_ai_router(callbacks, service_verifier))
     if reports is not None:
         app.include_router(build_public_router(reports, authenticate))
-        if service_verifier is not None:
-            app.include_router(build_internal_router(reports, service_verifier))
+        if report_verifier is not None:
+            app.include_router(build_internal_router(reports, report_verifier))
 
     @app.exception_handler(IncidentNotFound)
     @app.exception_handler(InvestigationNotFound)

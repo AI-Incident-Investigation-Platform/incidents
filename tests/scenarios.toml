@@ -101,6 +101,18 @@ layer = "integration"
 domain = "alerts"
 
 [[scenario]]
+id = "INC-ALT-008"
+title = "Свежая доставка переобрабатывает квитанцию, ранее отклонённую как expired"
+layer = "integration"
+domain = "alerts"
+
+[[scenario]]
+id = "INC-ALT-009"
+title = "Новый алерт не продолжает закрытый инцидент в активном слоте"
+layer = "integration"
+domain = "alerts"
+
+[[scenario]]
 id = "INC-INV-001"
 title = "Вторая активная попытка запрещена"
 layer = "unit"
@@ -133,6 +145,18 @@ domain = "ai"
 [[scenario]]
 id = "INC-AI-003"
 title = "Cancel после потерянного ответа Start доставляется в AI"
+layer = "integration"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-004"
+title = "Истёкшая попытка закрывается как timed_out и освобождает инцидент"
+layer = "integration"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-005"
+title = "Страницы событий отдают следующий sequence и требуют report.read"
 layer = "integration"
 domain = "ai"
 

@@ -94,6 +94,7 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
                     callbacks=CallbackService(sessions, ContextSource()),
                     service_verifier=FakeServiceTokenVerifier("main-ai-sink"),
                     reports=ReportService(sessions, access),
+                    report_verifier=FakeServiceTokenVerifier("incidents"),
                 )
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -179,6 +180,18 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
                         )
                     )
                     assert first.accepted
+                    report_path = f"/internal/v1/investigations/{investigation_id}/report"
+                    for audience, status_code in (("incidents", 200), ("main-ai-sink", 401)):
+                        internal_report = await client.get(
+                            report_path,
+                            headers={
+                                "Authorization": (
+                                    f"Bearer fake-service-token:content:{audience}:"
+                                    "incidents.reports.read"
+                                ),
+                            },
+                        )
+                        assert internal_report.status_code == status_code, internal_report.text
                     assert not second.accepted and second.deduplicated
                     evidence_page = await client.get(
                         f"/api/v1/investigations/{investigation_id}/evidence",

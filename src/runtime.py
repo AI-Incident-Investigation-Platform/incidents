@@ -146,6 +146,7 @@ app = create_app(
     CallbackService(sessions),
     JwtServiceTokenVerifier(keys, "main-ai-sink"),
     ReportService(sessions, access),
+    report_verifier=JwtServiceTokenVerifier(keys, "incidents"),
 )
 app.router.lifespan_context = lifespan
 

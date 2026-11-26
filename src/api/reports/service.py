@@ -68,11 +68,18 @@ class ReportService:
         self, principal: Principal, investigation_id: UUID, *, after_sequence: int, limit: int
     ) -> dict:
         await self._access.require(
-            principal, await self._run_project(investigation_id), "project.read"
+            principal, await self._run_project(investigation_id), "report.read"
         )
         async with self._sessions() as session:
-            rows = await CallbackRepository(session).events(investigation_id, after_sequence, limit)
-            return {"items": [row.payload for row in rows], "next_cursor": None}
+            rows = await CallbackRepository(session).events(
+                investigation_id, after_sequence, limit + 1
+            )
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            return {
+                "items": [row.payload for row in rows],
+                "next_cursor": str(rows[-1].sequence) if has_more else None,
+            }
 
     async def hypotheses(self, principal: Principal, investigation_id: UUID) -> dict:
         await self._access.require(
