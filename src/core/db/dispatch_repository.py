@@ -5,7 +5,8 @@ from uuid import UUID, uuid7
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.db.models import Incident, IncidentService, Investigation
+from src.core.db.models import Incident, IncidentService, Investigation, InvestigationResult
+from src.core.db.repository import IncidentRepository
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,61 @@ class CancelClaim:
 class DispatchRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    async def claim_timeout(self) -> tuple[Investigation, Incident] | None:
+        now = datetime.now(UTC)
+        candidate = (
+            await self.session.execute(
+                select(Investigation.id, Investigation.incident_id)
+                .where(
+                    Investigation.status.in_(("pending", "running")),
+                    Investigation.deadline.is_not(None),
+                    Investigation.deadline <= now,
+                )
+                .order_by(Investigation.deadline)
+                .limit(1)
+            )
+        ).one_or_none()
+        if candidate is None:
+            return None
+        incident = await self.session.get(Incident, candidate.incident_id, with_for_update=True)
+        run = await self.session.get(Investigation, candidate.id, with_for_update=True)
+        if (
+            incident is None
+            or run is None
+            or run.status not in {"pending", "running"}
+            or run.deadline is None
+            or run.deadline > now
+        ):
+            return None
+        await self._timeout(run, incident, now)
+        return run, incident
+
+    async def _timeout(self, run: Investigation, incident: Incident, now: datetime) -> None:
+        run.status = "timed_out"
+        run.finished_at = now
+        run.lease_token = None
+        run.lease_until = None
+        run.next_start_at = None
+        run.failure_code = "deadline_exceeded"
+        run.failure_message = "Истекло время расследования"
+        self.session.add(
+            InvestigationResult(
+                investigation_id=run.id,
+                status="timed_out",
+                payload={"status": "timed_out", "reason": "deadline_exceeded"},
+            )
+        )
+        incident.status = "open"
+        incident.updated_at = now
+        incident.version += 1
+        await IncidentRepository(self.session).add_timeline(
+            incident.id,
+            "investigation.finished",
+            "Расследование завершено",
+            "timed_out",
+            investigation_id=run.id,
+        )
 
     async def claim_start(self) -> DispatchClaim | None:
         now = datetime.now(UTC)
@@ -143,12 +199,9 @@ class DispatchRepository:
             and now >= run.deadline
             and run.status in {"pending", "running"}
         ):
-            run.status = "canceled"
-            run.finished_at = now
+            assert incident is not None
+            await self._timeout(run, incident, now)
             closed_now = True
-            if incident is not None:
-                incident.status = "open"
-                incident.version += 1
         if delivered:
             run.cancel_delivered_at = now
         elif run.status in {"pending", "running"}:

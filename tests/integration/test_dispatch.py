@@ -15,7 +15,7 @@ from src.api.investigations.schemas import InvestigationCreate
 from src.api.investigations.service import InvestigationService
 from src.core.ai_client import FakeAiClient
 from src.core.db.investigation_repository import InvestigationRepository
-from src.core.db.models import outbox
+from src.core.db.models import Incident, InvestigationResult, outbox
 from src.worker.dispatch import DispatchWorker
 
 
@@ -140,13 +140,79 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
                 assert await worker.run_once()
                 async with sessions() as session:
                     row = await InvestigationRepository(session).get(second.id)
-                    assert row is not None and row.status == "canceled"
+                    assert row is not None and row.status == "timed_out"
                     messages = (await session.execute(select(outbox.c.body))).scalars().all()
                     assert any(
                         body["type"] == "investigation.finished"
                         and body["data"]["investigation_id"] == str(second.id)
                         for body in messages
                     )
+            finally:
+                await transaction.rollback()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-AI-004")
+async def test_deadline_closes_attempt_and_releases_incident() -> None:
+    url = os.environ.get("AIIP_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("AIIP_TEST_DATABASE_URL is required")
+    if not urlparse(url).path.lstrip("/").startswith("incidents_test"):
+        raise RuntimeError("Integration test requires an incidents_test database")
+    engine = create_async_engine(url)
+    project_id, environment_id, user_id, session_id = (uuid7() for _ in range(4))
+    principal = Principal(user_id=user_id, session_id=session_id)
+    access = FakeAccessChecker()
+    access.allow(project_id, user_id, "incident.manage", "investigation.run")
+    try:
+        async with engine.connect() as connection:
+            transaction = await connection.begin()
+            try:
+                sessions = async_sessionmaker(
+                    bind=connection, join_transaction_mode="create_savepoint"
+                )
+                incident = await IncidentService(sessions, access).create(
+                    principal,
+                    IncidentCreate(
+                        title="AI deadline",
+                        project_id=project_id,
+                        environment_id=environment_id,
+                        service_ids=[],
+                        severity="high",
+                        detected_at=datetime.now(UTC),
+                    ),
+                )
+                service = InvestigationService(sessions, access)
+                run = await service.start(principal, incident.id, InvestigationCreate(), "timeout")
+                async with sessions.begin() as session:
+                    row = await InvestigationRepository(session).get(run.id)
+                    assert row is not None
+                    row.deadline = datetime.now(UTC) - timedelta(seconds=1)
+                ai = FakeAiClient()
+                worker = DispatchWorker(sessions, ai)
+                assert await worker.run_once()
+                assert not await worker.run_once()
+                assert ai.starts == []
+                async with sessions() as session:
+                    row = await InvestigationRepository(session).get(run.id)
+                    result = await session.get(InvestigationResult, run.id)
+                    current = await session.get(Incident, incident.id)
+                    assert row is not None and row.status == "timed_out"
+                    assert result is not None and result.status == "timed_out"
+                    assert current is not None and current.status == "open"
+                    messages = (await session.execute(select(outbox.c.body))).scalars().all()
+                    assert (
+                        sum(
+                            body["type"] == "investigation.finished"
+                            and body["data"]["investigation_id"] == str(run.id)
+                            for body in messages
+                        )
+                        == 1
+                    )
+                retry = await service.retry(principal, run.id, "retry-after-timeout")
+                assert retry.attempt == 2
             finally:
                 await transaction.rollback()
     finally:

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from src.api.incidents.service import incident_view
 from src.core.ai_client import AiBusy, AiClient, AiUncertain
 from src.core.db.dispatch_repository import DispatchClaim, DispatchRepository
-from src.core.db.models import outbox
+from src.core.db.models import Incident, Investigation, outbox
 from src.core.db.repository import IncidentRepository
 
 log = logging.getLogger(__name__)
@@ -24,6 +24,11 @@ class DispatchWorker:
         self._outbox = OutboxWriter(outbox)
 
     async def run_once(self) -> bool:
+        async with self._sessions.begin() as session:
+            timed_out = await DispatchRepository(session).claim_timeout()
+            if timed_out is not None:
+                await self._emit_terminal(session, *timed_out)
+                return True
         async with self._sessions.begin() as session:
             claim = await DispatchRepository(session).claim_start()
         if claim is not None:
@@ -51,53 +56,53 @@ class DispatchWorker:
                 cancel, delivered, not_found=not_found
             )
             if closed is not None:
-                run, incident = closed
-                finished = MessageV1.event(
-                    "investigation.finished",
-                    "incidents",
-                    {
-                        "investigation_id": str(run.id),
-                        "incident_id": str(incident.id),
-                        "status": "canceled",
-                        "outcome": None,
-                    },
-                    project_id=run.project_id,
-                    lifecycle_version=run.snapshot.get("lifecycle_version"),
-                    aggregate_type="investigation",
-                    aggregate_id=run.id,
-                    actor=Actor(kind="service", id="incidents"),
-                )
-                await self._outbox.add(
-                    session, finished, Destination.event("incidents", "investigation.finished")
-                )
-                changed = MessageV1.event(
-                    "incident.updated",
-                    "incidents",
-                    {
-                        "incident": (
-                            await incident_view(IncidentRepository(session), incident)
-                        ).model_dump(mode="json"),
-                        "changed": ["status"],
-                    },
-                    project_id=run.project_id,
-                    lifecycle_version=run.snapshot.get("lifecycle_version"),
-                    aggregate_type="incident",
-                    aggregate_id=incident.id,
-                    aggregate_version=incident.version,
-                    actor=Actor(kind="service", id="incidents"),
-                    causation_id=finished.message_id,
-                )
-                await self._outbox.add(
-                    session, changed, Destination.event("incidents", "incident.updated")
-                )
-                await self._outbox.add(
-                    session,
-                    changed.model_copy(
-                        update={"message_id": uuid7(), "causation_id": changed.message_id}
-                    ),
-                    Destination.live("incidents", live_project(run.project_id)),
-                )
+                await self._emit_terminal(session, *closed)
         return True
+
+    async def _emit_terminal(
+        self, session: AsyncSession, run: Investigation, incident: Incident
+    ) -> None:
+        finished = MessageV1.event(
+            "investigation.finished",
+            "incidents",
+            {
+                "investigation_id": str(run.id),
+                "incident_id": str(incident.id),
+                "status": run.status,
+                "outcome": None,
+            },
+            project_id=run.project_id,
+            lifecycle_version=run.snapshot.get("lifecycle_version"),
+            aggregate_type="investigation",
+            aggregate_id=run.id,
+            actor=Actor(kind="service", id="incidents"),
+        )
+        await self._outbox.add(
+            session, finished, Destination.event("incidents", "investigation.finished")
+        )
+        changed = MessageV1.event(
+            "incident.updated",
+            "incidents",
+            {
+                "incident": (await incident_view(IncidentRepository(session), incident)).model_dump(
+                    mode="json"
+                ),
+                "changed": ["status"],
+            },
+            project_id=run.project_id,
+            lifecycle_version=run.snapshot.get("lifecycle_version"),
+            aggregate_type="incident",
+            aggregate_id=incident.id,
+            aggregate_version=incident.version,
+            actor=Actor(kind="service", id="incidents"),
+            causation_id=finished.message_id,
+        )
+        await self._outbox.add(session, changed, Destination.event("incidents", "incident.updated"))
+        await self._outbox.add(
+            session,
+            changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
+            Destination.live("incidents", live_project(run.project_id)),
+        )
 
     async def _start(self, claim: DispatchClaim) -> None:
         state = "admitted"
