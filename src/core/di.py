@@ -1,0 +1,216 @@
+"""DI-провайдеры приложения."""
+
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+
+import httpx
+from aiip_kit.access.checker import DragonflyAccessChecker
+from aiip_kit.access.source import HttpAclSource
+from aiip_kit.api_tokens.reader import DragonflyApiTokenReader
+from aiip_kit.messaging.publisher import AmqpPublisher
+from aiip_kit.outbox.relay import OutboxRelay
+from aiip_kit.service_auth.jwks import JwksKeys
+from aiip_kit.service_auth.provider import AuthServiceTokenProvider
+from aiip_kit.service_auth.verifier import JwtServiceTokenVerifier
+from dishka import Provider, Scope, provide
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+
+from src.api.auth import BrowserAuth, CallbackAuth, ReportAuth
+from src.api.incidents.service import IncidentService
+from src.api.investigations.service import InvestigationService
+from src.api.receipts.service import ReceiptService
+from src.api.reports.service import ReportService
+from src.core.ai.callbacks import CallbackService
+from src.core.ai.client import HttpAiClient
+from src.core.config import cfg
+from src.core.db.models import outbox
+from src.core.projects.catalog import ProjectsCatalog
+from src.core.projects.config import HttpConfigSource
+from src.core.projects.context import HttpProjectContextSource
+from src.core.projects.receipts import HttpProjectReceipts
+from src.core.projects.topology import ProjectsTopology
+from src.core.security.authenticator import JwtUserAuthenticator
+from src.worker.alerts.service import AlertWorker
+from src.worker.cleanup import CleanupWorker
+from src.worker.config import ConfigWorker
+from src.worker.dispatch import DispatchWorker
+
+
+@dataclass(frozen=True)
+class Resources:
+    """Ресурсы процесса, принадлежащие контейнеру приложения."""
+
+    engine: AsyncEngine
+    http: httpx.AsyncClient
+    redis: Redis
+    publisher: AmqpPublisher
+
+
+class IncidentsProvider(Provider):
+    scope = Scope.APP
+
+    @provide
+    async def resources(self) -> AsyncIterator[Resources]:
+        async with AsyncExitStack() as cleanup:
+            engine = create_async_engine(
+                cfg.database.async_database_url, pool_size=3, max_overflow=0, pool_timeout=0.5
+            )
+            cleanup.push_async_callback(engine.dispose)
+            redis = Redis.from_url(cfg.cache.url, decode_responses=True)
+            cleanup.push_async_callback(redis.aclose)
+            http = httpx.AsyncClient(timeout=2.0)
+            cleanup.push_async_callback(http.aclose)
+            publisher = AmqpPublisher(cfg.rabbitmq.url)
+            cleanup.push_async_callback(publisher.close)
+            yield Resources(engine=engine, http=http, redis=redis, publisher=publisher)
+
+    @provide
+    def sessions(self, resources: Resources) -> async_sessionmaker:
+        return async_sessionmaker(resources.engine, expire_on_commit=False)
+
+    @provide
+    def keys(self, resources: Resources) -> JwksKeys:
+        return JwksKeys(resources.http, f"{cfg.auth.url.rstrip('/')}/.well-known/jwks.json")
+
+    @provide
+    def browser_auth(self, keys: JwksKeys) -> BrowserAuth:
+        return BrowserAuth(JwtUserAuthenticator(keys).authenticate)
+
+    @provide
+    def callback_auth(self, keys: JwksKeys) -> CallbackAuth:
+        return CallbackAuth(JwtServiceTokenVerifier(keys, "main-ai-sink"))
+
+    @provide
+    def report_auth(self, keys: JwksKeys) -> ReportAuth:
+        return ReportAuth(JwtServiceTokenVerifier(keys, "incidents"))
+
+    @provide
+    def service_tokens(self, resources: Resources) -> AuthServiceTokenProvider:
+        return AuthServiceTokenProvider(
+            resources.http, cfg.auth.url, cfg.auth.client_id, cfg.auth.client_secret
+        )
+
+    @provide
+    def access(
+        self, resources: Resources, service_tokens: AuthServiceTokenProvider
+    ) -> DragonflyAccessChecker:
+        source = HttpAclSource(
+            resources.http,
+            cfg.projects.url,
+            lambda: service_tokens.token("projects", ["projects.acl.read"]),
+        )
+        return DragonflyAccessChecker(resources.redis, source)
+
+    @provide
+    def ai_client(
+        self, resources: Resources, service_tokens: AuthServiceTokenProvider
+    ) -> HttpAiClient:
+        return HttpAiClient(
+            resources.http,
+            cfg.ai_backend.url,
+            lambda action: service_tokens.token("ai-backend", [f"ai.investigations.{action}"]),
+        )
+
+    @provide
+    def callbacks(
+        self,
+        sessions: async_sessionmaker,
+        resources: Resources,
+        service_tokens: AuthServiceTokenProvider,
+    ) -> CallbackService:
+        source = HttpProjectContextSource(
+            resources.http,
+            cfg.projects.url,
+            lambda: service_tokens.token("projects", ["projects.config.read"]),
+        )
+        return CallbackService(sessions, source)
+
+    @provide
+    def token_reader(
+        self, resources: Resources, service_tokens: AuthServiceTokenProvider
+    ) -> DragonflyApiTokenReader:
+        return DragonflyApiTokenReader(
+            resources.redis,
+            resources.http,
+            cfg.projects.url,
+            lambda: service_tokens.token("projects", ["projects.tokens.read"]),
+        )
+
+    @provide
+    def incidents(
+        self, sessions: async_sessionmaker, access: DragonflyAccessChecker, resources: Resources
+    ) -> IncidentService:
+        return IncidentService(
+            sessions,
+            access,
+            topology=ProjectsTopology(resources.http, cfg.projects.url),
+            catalog=ProjectsCatalog(resources.http, cfg.projects.url),
+        )
+
+    @provide
+    def investigations(
+        self, sessions: async_sessionmaker, access: DragonflyAccessChecker
+    ) -> InvestigationService:
+        return InvestigationService(sessions, access)
+
+    @provide
+    def receipts(
+        self,
+        sessions: async_sessionmaker,
+        access: DragonflyAccessChecker,
+        token_reader: DragonflyApiTokenReader,
+        browser_auth: BrowserAuth,
+        resources: Resources,
+        service_tokens: AuthServiceTokenProvider,
+    ) -> ReceiptService:
+        return ReceiptService(
+            sessions,
+            access,
+            token_reader,
+            browser_auth.authenticate,
+            deployments=HttpProjectReceipts(
+                resources.http,
+                cfg.projects.url,
+                lambda: service_tokens.token("projects", ["projects.receipts.read"]),
+            ),
+        )
+
+    @provide
+    def reports(
+        self, sessions: async_sessionmaker, access: DragonflyAccessChecker
+    ) -> ReportService:
+        return ReportService(sessions, access)
+
+    @provide
+    def relay(self, sessions: async_sessionmaker, resources: Resources) -> OutboxRelay:
+        return OutboxRelay(sessions, outbox, resources.publisher)
+
+    @provide
+    def dispatch(
+        self, sessions: async_sessionmaker, ai: HttpAiClient, callbacks: CallbackService
+    ) -> DispatchWorker:
+        return DispatchWorker(sessions, ai, callbacks)
+
+    @provide
+    def alerts(self, sessions: async_sessionmaker) -> AlertWorker:
+        return AlertWorker(sessions)
+
+    @provide
+    def cleanup(self, sessions: async_sessionmaker) -> CleanupWorker:
+        return CleanupWorker(sessions)
+
+    @provide
+    def config(
+        self,
+        sessions: async_sessionmaker,
+        resources: Resources,
+        service_tokens: AuthServiceTokenProvider,
+    ) -> ConfigWorker:
+        source = HttpConfigSource(
+            resources.http,
+            cfg.projects.url,
+            lambda: service_tokens.token("projects", ["projects.config.read"]),
+        )
+        return ConfigWorker(sessions, source)

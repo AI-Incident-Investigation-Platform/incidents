@@ -11,19 +11,34 @@ from aiip_kit.service_auth.fake import FakeServiceTokenVerifier
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from src.api.ai_callbacks.schemas import AIResultIn, ContextDeployment, ContextService
-from src.api.ai_callbacks.service import CallbackService
+from src.api.auth import BrowserAuth, CallbackAuth, ReportAuth
 from src.api.incidents.service import IncidentService
 from src.api.investigations.service import InvestigationService
 from src.api.reports.service import ReportService
-from src.core.db.callback_repository import CallbackRepository
+from src.core.ai.callbacks import CallbackService
+from src.core.ai.schemas import (
+    AIResultIn,
+    EvidenceIn,
+    InvestigationEventIn,
+    SourceLinkIn,
+)
 from src.core.db.models import outbox
-from src.main import create_app
+from src.core.db.repositories.investigation_result import InvestigationResultRepository
+from src.core.db.repositories.rca_report import RcaReportRepository
+from src.core.projects.context import ContextDeployment, ContextService, HttpProjectContextSource
+from tests.support.ai import report as ai_report
+from tests.support.app import app_with_dependencies
+from tests.support.catalog import FakeCatalog
+from tests.support.projects import callback_service, incident_service
 
 
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-AI-001")
-async def test_first_terminal_result_wins_and_review_does_not_change_report() -> None:
+@pytest.mark.parametrize("event_first", [True, False], ids=["event-first", "result-first"])
+async def test_first_terminal_result_wins_and_review_does_not_change_report(
+    event_first: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     url = os.environ.get("AIIP_TEST_DATABASE_URL")
     if not url:
         pytest.skip("AIIP_TEST_DATABASE_URL is required")
@@ -47,57 +62,82 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
     async def authenticate(authorization: str | None) -> Principal:
         return principal
 
-    class ContextSource:
-        async def fetch(
-            self,
-            project: UUID,
-            environment: UUID,
-            services: list[UUID],
-            start: datetime,
-            end: datetime,
-        ) -> tuple[list[ContextService], list[ContextDeployment]]:
-            assert (project, environment, services) == (project_id, environment_id, [service_id])
-            service = ContextService(
-                id=service_id,
-                project_id=project,
-                environment_id=environment,
-                name="database",
-                external_names=[],
-                created_at=start,
-            )
-            deployment = ContextDeployment(
-                id=uuid7(),
-                project_id=project,
-                environment_id=environment,
-                service_id=service_id,
-                version="1.0",
-                deployed_at=end,
-                status="succeeded",
-                source="test",
-            )
-            return [service, service.model_copy(update={"project_id": uuid7()})], [
-                deployment,
-                deployment.model_copy(update={"environment_id": uuid7()}),
-            ]
+    async def projects_token() -> str:
+        return "projects-service-token"
+
+    def project_context(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/internal/v1/projects/{project_id}/investigation-context"
+        assert request.url.params["environment_id"] == str(environment_id)
+        assert request.url.params.get_list("service_id") == [str(service_id)]
+        assert request.headers["Authorization"] == "Bearer projects-service-token"
+        start = datetime.fromisoformat(request.url.params["from"])
+        end = datetime.fromisoformat(request.url.params["to"])
+        service = ContextService(
+            id=service_id,
+            project_id=project_id,
+            environment_id=environment_id,
+            name="database",
+            external_names=[],
+            created_at=start,
+        )
+        deployment = ContextDeployment(
+            id=uuid7(),
+            project_id=project_id,
+            environment_id=environment_id,
+            service_id=service_id,
+            version="1.0",
+            deployed_at=end,
+            status="succeeded",
+            source="test",
+        )
+        return httpx.Response(
+            200,
+            json={
+                "services": [
+                    service.model_dump(mode="json"),
+                    service.model_copy(update={"project_id": uuid7()}).model_dump(mode="json"),
+                ],
+                "deployments": [
+                    deployment.model_dump(mode="json"),
+                    deployment.model_copy(update={"environment_id": uuid7()}).model_dump(
+                        mode="json"
+                    ),
+                ],
+            },
+        )
 
     try:
-        async with engine.connect() as connection:
+        async with (
+            engine.connect() as connection,
+            httpx.AsyncClient(transport=httpx.MockTransport(project_context)) as projects_http,
+        ):
             transaction = await connection.begin()
             try:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                app = create_app(
-                    IncidentService(sessions, access),
-                    authenticate,
-                    InvestigationService(sessions, access),
-                    callbacks=CallbackService(sessions, ContextSource()),
-                    service_verifier=FakeServiceTokenVerifier("main-ai-sink"),
-                    reports=ReportService(sessions, access),
-                    report_verifier=FakeServiceTokenVerifier("incidents"),
+                app = app_with_dependencies(
+                    monkeypatch,
+                    {
+                        IncidentService: incident_service(sessions, access, catalog=FakeCatalog()),
+                        BrowserAuth: BrowserAuth(authenticate),
+                        InvestigationService: InvestigationService(sessions, access),
+                        CallbackService: CallbackService(
+                            sessions,
+                            HttpProjectContextSource(
+                                projects_http, "http://projects", projects_token
+                            ),
+                        ),
+                        CallbackAuth: CallbackAuth(FakeServiceTokenVerifier("main-ai-sink")),
+                        ReportService: ReportService(sessions, access),
+                        ReportAuth: ReportAuth(FakeServiceTokenVerifier("incidents")),
+                    },
                 )
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                    cookies={"access_token": "test-session"},
+                    headers={"Origin": "http://localhost"},
                 ) as client:
                     created = await client.post(
                         "/api/v1/incidents",
@@ -148,7 +188,7 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
                     )
                     assert started.status_code == 202, started.text
                     investigation_id = UUID(started.json()["id"])
-                    service = CallbackService(sessions)
+                    service = callback_service(sessions)
                     evidence_ids = [uuid7(), uuid7()]
                     body = AIResultIn(
                         schema_version="1.0",
@@ -157,27 +197,63 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
                         incident_id=incident_id,
                         status="completed",
                         finished_at=datetime.now(UTC),
-                        report={
-                            "summary": "Original RCA",
-                            "root_cause": "DB pool exhausted",
-                            "remediation": [],
-                        },
+                        report=ai_report(
+                            incident_id,
+                            investigation_id,
+                            summary="Original RCA",
+                            root_cause="DB pool exhausted",
+                            evidence_ids=tuple(evidence_ids),
+                        ),
                         hypotheses=[],
                         evidence=[
-                            {
-                                "id": str(item_id),
-                                "title": f"Evidence {index}",
-                                "source": {"source_type": "manual"},
-                            }
+                            EvidenceIn(
+                                id=item_id,
+                                investigation_id=investigation_id,
+                                title=f"Evidence {index}",
+                                summary="Observed evidence",
+                                source=SourceLinkIn(source_type="manual"),
+                                service_ids=[],
+                                hypothesis_ids=[],
+                                collected_at=datetime.now(UTC),
+                            )
                             for index, item_id in enumerate(evidence_ids)
                         ],
                         timeline=[],
                     )
-                    first = await service.result(body)
+                    terminal = InvestigationEventIn(
+                        schema_version="1.0",
+                        event_id=uuid7(),
+                        investigation_id=investigation_id,
+                        incident_id=incident_id,
+                        sequence=1,
+                        type="investigation.completed",
+                        occurred_at=body.finished_at,
+                        data={},
+                    )
+                    events_path = f"/api/v1/investigations/{investigation_id}/events"
+                    if event_first:
+                        assert (await service.event(terminal.to_dto())).accepted
+                        waiting = await client.get(events_path)
+                        assert waiting.status_code == 200
+                        assert waiting.json()["items"] == []
+                        async with sessions() as session:
+                            live_event = await session.scalar(
+                                select(outbox.c.body).where(
+                                    outbox.c.body["type"].astext == "investigation.event"
+                                )
+                            )
+                            assert live_event is None
+                    first = await service.result(body.to_dto())
+                    if not event_first:
+                        assert (await service.event(terminal.to_dto())).accepted
+                    assert (await service.event(terminal.to_dto())).deduplicated
+                    history = await client.get(events_path)
+                    assert history.status_code == 200
+                    assert history.json()["items"] == [terminal.model_dump(mode="json")]
                     second = await service.result(
                         body.model_copy(
                             update={"event_id": uuid7(), "status": "failed", "report": None}
-                        )
+                        ).to_dto()
                     )
                     assert first.accepted
                     report_path = f"/internal/v1/investigations/{investigation_id}/report"
@@ -244,9 +320,8 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
                         review_next.json()["items"][0]["id"] != review_page.json()["items"][0]["id"]
                     )
                     async with sessions() as session:
-                        repo = CallbackRepository(session)
-                        result = await repo.result(investigation_id)
-                        report = await repo.report(investigation_id)
+                        result = await InvestigationResultRepository(session).get(investigation_id)
+                        report = await RcaReportRepository(session).get(investigation_id)
                         assert result is not None and result.status == "completed"
                         assert report is not None and report.summary == "Original RCA"
                         messages = (
@@ -261,6 +336,12 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report() ->
                             and body["data"]["incident"]["status"] == "awaiting_review"
                         ]
                         assert len(live_updates) == 1
+                        assert [
+                            body["data"]
+                            for body, destination in messages
+                            if body["type"] == "investigation.event"
+                            and destination["exchange"] == "incidents.live"
+                        ] == [terminal.model_dump(mode="json")]
             finally:
                 await transaction.rollback()
     finally:

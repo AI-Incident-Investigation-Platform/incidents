@@ -18,8 +18,14 @@ spec:
           image: aiip-incidents:dev
           imagePullPolicy: IfNotPresent
           command: ["alembic", "upgrade", "head"]
-          envFrom:
-            - secretRef: {name: incidents}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
+          volumeMounts:
+            - name: secret
+              mountPath: /app/config.toml
+              subPath: config.toml
+      volumes:
+        - name: secret
+          secret:
+            secretName: incidents

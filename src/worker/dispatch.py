@@ -3,39 +3,51 @@ import logging
 from contextlib import suppress
 from uuid import uuid7
 
+from aiip_kit.errors import ProjectNotFoundError
 from aiip_kit.messaging.message import Actor, MessageV1
 from aiip_kit.messaging.topology import Destination, live_project
-from aiip_kit.outbox.writer import OutboxWriter
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.api.incidents.service import incident_view
-from src.core.ai_client import AiBusy, AiClient, AiUncertain
-from src.core.db.dispatch_repository import DispatchClaim, DispatchRepository
-from src.core.db.models import Incident, Investigation, outbox
-from src.core.db.repository import IncidentRepository
+from src.core.ai.callbacks import CallbackService
+from src.core.ai.client import AiBusy, AiClient, AiUncertain
+from src.core.ai.schemas import AIResultIn
+from src.core.db.dto.dispatch import DispatchClaim, ResultClaim
+from src.core.db.models import Incident, Investigation
+from src.core.db.uow import UnitOfWork
+from src.core.errors import CallbackConflict, IncidentNotFound, InvestigationNotFound
+from src.core.event_payloads import incident_payload
 
 log = logging.getLogger(__name__)
 
 
 class DispatchWorker:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], ai: AiClient) -> None:
+    def __init__(
+        self, sessions: async_sessionmaker[AsyncSession], ai: AiClient, callbacks: CallbackService
+    ) -> None:
         self._sessions = sessions
         self._ai = ai
-        self._outbox = OutboxWriter(outbox)
+        self._callbacks = callbacks
 
     async def run_once(self) -> bool:
         async with self._sessions.begin() as session:
-            timed_out = await DispatchRepository(session).claim_timeout()
+            uow = UnitOfWork(session)
+            timed_out = await uow.dispatch.claim_timeout()
             if timed_out is not None:
-                await self._emit_terminal(session, *timed_out)
+                await self._emit_terminal(uow, *timed_out)
                 return True
         async with self._sessions.begin() as session:
-            claim = await DispatchRepository(session).claim_start()
+            result = await UnitOfWork(session).dispatch.claim_result()
+        if result is not None:
+            await self._check_result(result)
+            return True
+        async with self._sessions.begin() as session:
+            claim = await UnitOfWork(session).dispatch.claim_start()
         if claim is not None:
             await self._start(claim)
             return True
         async with self._sessions.begin() as session:
-            cancel = await DispatchRepository(session).claim_cancel()
+            cancel = await UnitOfWork(session).dispatch.claim_cancel()
         if cancel is None:
             return False
         delivered = False
@@ -52,16 +64,37 @@ class DispatchWorker:
                 extra={"investigation_id": str(cancel.investigation_id)},
             )
         async with self._sessions.begin() as session:
-            closed = await DispatchRepository(session).apply_cancel(
-                cancel, delivered, not_found=not_found
-            )
+            uow = UnitOfWork(session)
+            closed = await uow.dispatch.apply_cancel(cancel, delivered, not_found=not_found)
             if closed is not None:
-                await self._emit_terminal(session, *closed)
+                await self._emit_terminal(uow, *closed)
         return True
 
-    async def _emit_terminal(
-        self, session: AsyncSession, run: Investigation, incident: Incident
-    ) -> None:
+    async def _check_result(self, claim: ResultClaim) -> None:
+        try:
+            payload = await self._ai.result(claim.investigation_id)
+            if payload is not None:
+                body = AIResultIn.model_validate(payload).to_dto()
+                if body.investigation_id != claim.investigation_id or body.incident_id != (
+                    claim.incident_id
+                ):
+                    raise CallbackConflict("Результат не относится к запрошенному расследованию")
+                await self._callbacks.result(body)
+        except AiUncertain, ValidationError, CallbackConflict:
+            log.warning(
+                "AI result readback unavailable",
+                extra={"investigation_id": str(claim.investigation_id)},
+            )
+        except IncidentNotFound, InvestigationNotFound, ProjectNotFoundError:
+            # Проект мог удалиться, пока выполнялся HTTP-запрос.
+            return
+        async with self._sessions.begin() as session:
+            uow = UnitOfWork(session)
+            timed_out = await uow.dispatch.finish_result_check(claim)
+            if timed_out is not None:
+                await self._emit_terminal(uow, *timed_out)
+
+    async def _emit_terminal(self, uow: UnitOfWork, run: Investigation, incident: Incident) -> None:
         finished = MessageV1.event(
             "investigation.finished",
             "incidents",
@@ -77,16 +110,12 @@ class DispatchWorker:
             aggregate_id=run.id,
             actor=Actor(kind="service", id="incidents"),
         )
-        await self._outbox.add(
-            session, finished, Destination.event("incidents", "investigation.finished")
-        )
+        await uow.enqueue(finished, Destination.event("incidents", "investigation.finished"))
         changed = MessageV1.event(
             "incident.updated",
             "incidents",
             {
-                "incident": (await incident_view(IncidentRepository(session), incident)).model_dump(
-                    mode="json"
-                ),
+                "incident": await incident_payload(uow.incidents, incident),
                 "changed": ["status"],
             },
             project_id=run.project_id,
@@ -97,9 +126,8 @@ class DispatchWorker:
             actor=Actor(kind="service", id="incidents"),
             causation_id=finished.message_id,
         )
-        await self._outbox.add(session, changed, Destination.event("incidents", "incident.updated"))
-        await self._outbox.add(
-            session,
+        await uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
+        await uow.enqueue(
             changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
             Destination.live("incidents", live_project(run.project_id)),
         )
@@ -119,7 +147,7 @@ class DispatchWorker:
         except AiUncertain:
             state = "unknown"
         async with self._sessions.begin() as session:
-            await DispatchRepository(session).apply_start(
+            await UnitOfWork(session).dispatch.apply_start(
                 claim, state=state, status=status, retry_after=retry_after
             )
 

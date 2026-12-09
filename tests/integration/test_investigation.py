@@ -10,15 +10,20 @@ from aiip_kit.access.model import Principal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from src.api.auth import BrowserAuth
 from src.api.incidents.service import IncidentService
 from src.api.investigations.service import InvestigationService
 from src.core.db.models import outbox
-from src.main import create_app
+from tests.support.app import app_with_dependencies
+from tests.support.catalog import FakeCatalog
+from tests.support.projects import incident_service
 
 
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-INV-003")
-async def test_start_is_idempotent_and_retry_creates_next_attempt() -> None:
+async def test_start_is_idempotent_and_retry_creates_next_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     url = os.environ.get("AIIP_TEST_DATABASE_URL")
     if not url:
         pytest.skip("AIIP_TEST_DATABASE_URL is required")
@@ -40,13 +45,19 @@ async def test_start_is_idempotent_and_retry_creates_next_attempt() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                app = create_app(
-                    IncidentService(sessions, access),
-                    authenticate,
-                    InvestigationService(sessions, access),
+                app = app_with_dependencies(
+                    monkeypatch,
+                    {
+                        IncidentService: incident_service(sessions, access, catalog=FakeCatalog()),
+                        BrowserAuth: BrowserAuth(authenticate),
+                        InvestigationService: InvestigationService(sessions, access),
+                    },
                 )
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                    cookies={"access_token": "test-session"},
+                    headers={"Origin": "http://localhost"},
                 ) as client:
                     created = await client.post(
                         "/api/v1/incidents",

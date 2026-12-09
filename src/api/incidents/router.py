@@ -1,12 +1,18 @@
-from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import UUID
 
-from aiip_kit.access.model import Principal
-from fastapi import APIRouter, Cookie, Depends, Header, Query, status
+from dishka.integrations.fastapi import DishkaRoute, FromDishka
+from fastapi import APIRouter, Cookie, Header, Query, status
 from pydantic import AwareDatetime
 
+from src.api.auth import BrowserAuth, BrowserPrincipal
+from src.api.incidents.dto import (
+    ChangeIncidentStatusDTO,
+    CreateIncidentDTO,
+    CreateReviewDTO,
+    IncidentPatchDTO,
+)
 from src.api.incidents.schemas import (
     IncidentCreate,
     IncidentPage,
@@ -18,41 +24,48 @@ from src.api.incidents.schemas import (
     ReviewPage,
     ReviewView,
     TimelinePage,
+    TimelineView,
 )
 from src.api.incidents.service import IncidentService
+from src.core.errors import InvalidRequestError
 
-Authenticate = Callable[[str | None], Awaitable[Principal]]
 
-
-def build_router(service: IncidentService, authenticate: Authenticate) -> APIRouter:
-    router = APIRouter(prefix="/api/v1", tags=["incidents"])
-
-    async def principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
-        return await authenticate(authorization)
+def _build_router() -> APIRouter:
+    router = APIRouter(prefix="/api/v1", tags=["incidents"], route_class=DishkaRoute)
 
     @router.get("/overview")
     async def overview(
         project_id: UUID,
+        service: FromDishka[IncidentService],
+        auth: FromDishka[BrowserAuth],
         environment_id: UUID | None = None,
         start: Annotated[AwareDatetime | None, Query(alias="from")] = None,
         end: Annotated[AwareDatetime | None, Query(alias="to")] = None,
-        authorization: Annotated[str | None, Header()] = None,
         access_token: Annotated[str | None, Cookie()] = None,
     ) -> Overview:
-        auth = authorization or (f"Bearer {access_token}" if access_token else None)
-        user = await authenticate(auth)
-        return await service.overview(user, auth or "", project_id, environment_id, start, end)
+        user = await auth.authenticate(access_token)
+        result = await service.overview(
+            user, f"Bearer {access_token}", project_id, environment_id, start, end
+        )
+        return Overview.model_validate(result, from_attributes=True)
 
     @router.post("/incidents", status_code=status.HTTP_201_CREATED)
     async def create(
-        body: IncidentCreate, user: Annotated[Principal, Depends(principal)]
+        body: IncidentCreate,
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
+        access_token: Annotated[str | None, Cookie()] = None,
     ) -> IncidentView:
-        return await service.create(user, body)
+        result = await service.create(
+            user, CreateIncidentDTO(**body.model_dump()), f"Bearer {access_token}"
+        )
+        return IncidentView.model_validate(result)
 
     @router.get("/incidents")
     async def list_incidents(
         project_id: UUID,
-        user: Annotated[Principal, Depends(principal)],
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         cursor: str | None = None,
         status_filter: Annotated[str | None, Query(alias="status")] = None,
@@ -64,7 +77,7 @@ def build_router(service: IncidentService, authenticate: Authenticate) -> APIRou
         to_time: Annotated[datetime | None, Query(alias="to")] = None,
         sort: str = "detected_at_desc",
     ) -> IncidentPage:
-        return await service.list(
+        page = await service.list(
             user,
             project_id,
             limit=limit,
@@ -78,55 +91,103 @@ def build_router(service: IncidentService, authenticate: Authenticate) -> APIRou
             to_time=to_time,
             sort=sort,
         )
+        return IncidentPage(
+            items=[IncidentView.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+        )
 
     @router.get("/incidents/{incident_id}")
     async def get(
-        incident_id: UUID, user: Annotated[Principal, Depends(principal)]
+        incident_id: UUID, user: BrowserPrincipal, service: FromDishka[IncidentService]
     ) -> IncidentView:
-        return await service.get(user, incident_id)
+        return IncidentView.model_validate(await service.get(user, incident_id))
 
     @router.patch("/incidents/{incident_id}")
     async def patch(
         incident_id: UUID,
         body: IncidentPatch,
-        user: Annotated[Principal, Depends(principal)],
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
         if_match: Annotated[str, Header(alias="If-Match")],
+        access_token: Annotated[str | None, Cookie()] = None,
     ) -> IncidentView:
-        version = int(if_match.strip('"'))
-        return await service.patch(user, incident_id, body, version)
+        try:
+            version = int(if_match.strip('"'))
+        except ValueError as exc:
+            raise InvalidRequestError("Неверный If-Match") from exc
+        patch = cast(IncidentPatchDTO, body.model_dump(exclude_unset=True))
+        result = await service.patch(user, incident_id, patch, version, f"Bearer {access_token}")
+        return IncidentView.model_validate(result)
 
     @router.patch("/incidents/{incident_id}/status")
     async def change_status(
         incident_id: UUID,
         body: IncidentStatusChange,
-        user: Annotated[Principal, Depends(principal)],
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> IncidentView:
-        return await service.change_status(user, incident_id, body)
+        result = await service.change_status(
+            user, incident_id, ChangeIncidentStatusDTO(body.status, body.comment), idempotency_key
+        )
+        return IncidentView.model_validate(result)
 
-    @router.get("/incidents/{incident_id}/timeline")
+    @router.get(
+        "/incidents/{incident_id}/timeline",
+        description=(
+            "project.read: технические вехи с фиксированными заголовками, без текстов "
+            "Review/AI и диагностических ссылок; с report.read — полный timeline. "
+            "Фильтр применяется до пагинации."
+        ),
+        openapi_extra={
+            "x-required-permissions": ["project.read"],
+            "x-optional-permissions": ["report.read"],
+        },
+    )
     async def timeline(
         incident_id: UUID,
-        user: Annotated[Principal, Depends(principal)],
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         cursor: str | None = None,
     ) -> TimelinePage:
-        return await service.timeline(user, incident_id, limit=limit, cursor=cursor)
+        page = await service.timeline(user, incident_id, limit=limit, cursor=cursor)
+        return TimelinePage(
+            items=[TimelineView.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+        )
 
     @router.post("/incidents/{incident_id}/reviews", status_code=status.HTTP_201_CREATED)
     async def add_review(
         incident_id: UUID,
         body: ReviewCreate,
-        user: Annotated[Principal, Depends(principal)],
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
+        idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> ReviewView:
-        return await service.add_review(user, incident_id, body)
+        result = await service.add_review(
+            user, incident_id, CreateReviewDTO(**body.model_dump()), idempotency_key
+        )
+        return ReviewView.model_validate(result)
 
-    @router.get("/incidents/{incident_id}/reviews")
+    @router.get(
+        "/incidents/{incident_id}/reviews",
+        openapi_extra={"x-required-permissions": ["report.read"]},
+    )
     async def reviews(
         incident_id: UUID,
-        user: Annotated[Principal, Depends(principal)],
+        user: BrowserPrincipal,
+        service: FromDishka[IncidentService],
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         cursor: str | None = None,
     ) -> ReviewPage:
-        return await service.reviews(user, incident_id, limit=limit, cursor=cursor)
+        page = await service.reviews(user, incident_id, limit=limit, cursor=cursor)
+        return ReviewPage(
+            items=[ReviewView.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+        )
 
     return router
+
+
+router = _build_router()

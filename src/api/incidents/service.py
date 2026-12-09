@@ -2,56 +2,47 @@ import base64
 import binascii
 import json
 from asyncio import timeout
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid7
 
 from aiip_kit.access.checker import AccessChecker
 from aiip_kit.access.model import Principal
-from aiip_kit.errors import DependencyUnavailableError, ProjectNotFoundError
+from aiip_kit.errors import DependencyUnavailableError
 from aiip_kit.messaging.message import Actor, MessageV1
 from aiip_kit.messaging.topology import Destination, live_project
-from aiip_kit.outbox.writer import OutboxWriter
+from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.api.incidents.rules import IncidentConflict, resolve_status, validate_patch
-from src.api.incidents.schemas import (
-    IncidentCreate,
-    IncidentPage,
-    IncidentPatch,
-    IncidentStatusChange,
-    IncidentView,
-    Overview,
-    ReviewCreate,
-    ReviewPage,
-    ReviewView,
-    TimelinePage,
-    TimelineView,
+from src.api.idempotency import request_hash
+from src.api.incidents.dto import (
+    ChangeIncidentStatusDTO,
+    CreateIncidentDTO,
+    CreateReviewDTO,
+    IncidentPatchDTO,
+    OverviewDTO,
+    PageDTO,
+    ReviewDTO,
+    TimelineEntryDTO,
 )
-from src.core.db.models import Incident, ProjectTombstone, Review, outbox
-from src.core.db.repository import IncidentRepository
-from src.core.projects_topology import ProjectsTopology
+from src.api.incidents.rules import resolve_status, validate_patch
+from src.core.db.dto.incident import IncidentDetailsDTO
+from src.core.db.dto.timeline_entry import TimelineMilestoneDTO
+from src.core.db.enums import TimelineMilestone
+from src.core.db.models import Incident, Review
+from src.core.db.uow import UnitOfWork
+from src.core.errors import (
+    IdempotencyConflict,
+    IncidentConflict,
+    IncidentNotFound,
+    InvalidRequestError,
+    StaleIncident,
+)
+from src.core.projects.catalog import IncidentCatalog
+from src.core.projects.topology import ProjectTopology
 
-
-class IncidentNotFound(Exception):
-    pass
-
-
-class StaleIncident(Exception):
-    pass
-
-
-async def incident_view(repo: IncidentRepository, incident: Incident) -> IncidentView:
-    services = await repo.services(incident.id)
-    return IncidentView.model_validate(
-        {
-            **{
-                field: getattr(incident, field)
-                for field in IncidentView.model_fields
-                if field != "service_ids"
-            },
-            "service_ids": [service.service_id for service in services],
-        }
-    )
+_incident_snapshot = TypeAdapter(IncidentDetailsDTO)
+_review_snapshot = TypeAdapter(ReviewDTO)
 
 
 def _cursor(incident: Incident) -> str:
@@ -75,7 +66,7 @@ def _read_severity_cursor(value: str | None) -> tuple[int, datetime, UUID] | Non
             raise ValueError
         return rank, datetime.fromisoformat(timestamp), UUID(incident_id)
     except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
-        raise ValueError("Неверный cursor") from exc
+        raise InvalidRequestError("Неверный cursor") from exc
 
 
 def _read_cursor(value: str | None) -> tuple[datetime, UUID] | None:
@@ -86,10 +77,10 @@ def _read_cursor(value: str | None) -> tuple[datetime, UUID] | None:
         timestamp, incident_id = json.loads(raw)
         return datetime.fromisoformat(timestamp), UUID(incident_id)
     except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
-        raise ValueError("Неверный cursor") from exc
+        raise InvalidRequestError("Неверный cursor") from exc
 
 
-def _timeline_cursor(entry: TimelineView) -> str:
+def _timeline_cursor(entry: TimelineEntryDTO) -> str:
     data = [entry.occurred_at.isoformat(), str(entry.id)]
     return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
 
@@ -99,13 +90,14 @@ class IncidentService:
         self,
         sessions: async_sessionmaker[AsyncSession],
         access: AccessChecker,
-        writer: OutboxWriter | None = None,
-        topology: ProjectsTopology | None = None,
+        *,
+        topology: ProjectTopology,
+        catalog: IncidentCatalog,
     ) -> None:
         self._sessions = sessions
         self._access = access
-        self._writer = writer or OutboxWriter(outbox)
         self._topology = topology
+        self._catalog = catalog
 
     async def overview(
         self,
@@ -115,12 +107,10 @@ class IncidentService:
         environment_id: UUID | None,
         start: datetime | None,
         end: datetime | None,
-    ) -> Overview:
+    ) -> OverviewDTO:
         await self._access.require(principal, project_id, "project.read")
         if start is not None and end is not None and start > end:
-            raise ValueError("from должен быть раньше to")
-        if self._topology is None:
-            raise DependencyUnavailableError("projects")
+            raise InvalidRequestError("from должен быть раньше to")
         try:
             async with timeout(5):
                 healthy, total = await self._topology.counts(
@@ -130,14 +120,14 @@ class IncidentService:
             raise DependencyUnavailableError("projects") from exc
         now = datetime.now(UTC)
         async with self._sessions() as session:
-            opened, critical, active, resolved = await IncidentRepository(session).overview_counts(
+            counts = await UnitOfWork(session).incidents.overview_counts(
                 project_id, environment_id, start, end, now - timedelta(days=1), now
             )
-        return Overview(
-            open_incidents=opened,
-            critical_incidents=critical,
-            active_investigations=active,
-            resolved_last_24h=resolved,
+        return OverviewDTO(
+            open_incidents=counts.open_incidents,
+            critical_incidents=counts.critical_incidents,
+            active_investigations=counts.active_investigations,
+            resolved_last_24h=counts.resolved_last_24h,
             healthy_services=healthy,
             total_services=total,
             generated_at=now,
@@ -145,17 +135,14 @@ class IncidentService:
 
     async def _project_id(self, incident_id: UUID) -> UUID:
         async with self._sessions() as session:
-            incident = await IncidentRepository(session).get(incident_id)
+            incident = await UnitOfWork(session).incidents.get(incident_id)
             if incident is None:
                 raise IncidentNotFound
             return incident.project_id
 
-    async def _view(self, repo: IncidentRepository, incident: Incident) -> IncidentView:
-        return await incident_view(repo, incident)
-
     async def _event(
         self,
-        session: AsyncSession,
+        uow: UnitOfWork,
         incident: Incident,
         type: str,
         actor_id: UUID,
@@ -173,24 +160,28 @@ class IncidentService:
             lifecycle_version=lifecycle_version,
             actor=Actor(kind="user", id=str(actor_id)),
         )
-        await self._writer.add(session, message, Destination.event("incidents", type))
+        await uow.enqueue(message, Destination.event("incidents", type))
         if type in {"incident.created", "incident.updated"}:
             live_message = message.model_copy(
                 update={"message_id": uuid7(), "causation_id": message.message_id}
             )
-            await self._writer.add(
-                session,
+            await uow.enqueue(
                 live_message,
                 Destination.live("incidents", live_project(incident.project_id)),
             )
 
-    async def create(self, principal: Principal, body: IncidentCreate) -> IncidentView:
+    async def create(
+        self, principal: Principal, body: CreateIncidentDTO, authorization: str
+    ) -> IncidentDetailsDTO:
         grant = await self._access.require(principal, body.project_id, "incident.manage")
+        await self._catalog.validate(
+            body.project_id, body.environment_id, body.service_ids, authorization
+        )
         async with self._sessions.begin() as session:
-            repo = IncidentRepository(session)
+            uow = UnitOfWork(session)
+            repo = uow.incidents
+            await uow.tombstones.require_active(body.project_id)
             display_number = await repo.next_display_number(body.project_id)
-            if await session.get(ProjectTombstone, body.project_id) is not None:
-                raise ProjectNotFoundError(body.project_id)
             incident = Incident(
                 project_id=body.project_id,
                 environment_id=body.environment_id,
@@ -203,31 +194,31 @@ class IncidentService:
                 detected_at=body.detected_at,
                 version=1,
             )
-            await repo.add(incident)
+            await repo.add_and_flush(incident)
             await repo.replace_services(incident.id, body.service_ids)
-            await repo.add_timeline(
+            uow.timeline.add_entry(
                 incident.id, "incident.created", "Инцидент создан", "Ручное создание"
             )
-            await session.flush()
-            view = await self._view(repo, incident)
+            await uow.flush()
+            view = await repo.details(incident)
             await self._event(
-                session,
+                uow,
                 incident,
                 "incident.created",
                 principal.user_id,
                 grant.lifecycle_version,
-                {"incident": view.model_dump(mode="json")},
+                {"incident": _incident_snapshot.dump_python(view, mode="json")},
             )
             return view
 
-    async def get(self, principal: Principal, incident_id: UUID) -> IncidentView:
+    async def get(self, principal: Principal, incident_id: UUID) -> IncidentDetailsDTO:
         await self._access.require(principal, await self._project_id(incident_id), "project.read")
         async with self._sessions() as session:
-            repo = IncidentRepository(session)
+            repo = UnitOfWork(session).incidents
             incident = await repo.get(incident_id)
             if incident is None:
                 raise IncidentNotFound
-            return await self._view(repo, incident)
+            return await repo.details(incident)
 
     async def list(
         self,
@@ -244,7 +235,7 @@ class IncidentService:
         from_time: datetime | None = None,
         to_time: datetime | None = None,
         sort: str = "detected_at_desc",
-    ) -> IncidentPage:
+    ) -> PageDTO[IncidentDetailsDTO]:
         await self._access.require(principal, project_id, "project.read")
         if sort not in {
             "detected_at_desc",
@@ -253,11 +244,11 @@ class IncidentService:
             "detected_at",
             "severity",
         }:
-            raise ValueError("Неверная сортировка")
+            raise InvalidRequestError("Неверная сортировка")
         if from_time is not None and to_time is not None and from_time > to_time:
-            raise ValueError("from должен быть раньше to")
+            raise InvalidRequestError("from должен быть раньше to")
         async with self._sessions() as session:
-            repo = IncidentRepository(session)
+            repo = UnitOfWork(session).incidents
             incidents = await repo.list_incidents(
                 project_id,
                 limit=limit + 1,
@@ -275,8 +266,8 @@ class IncidentService:
             )
             has_more = len(incidents) > limit
             incidents = incidents[:limit]
-            return IncidentPage(
-                items=[await self._view(repo, incident) for incident in incidents],
+            return PageDTO(
+                items=[await repo.details(incident) for incident in incidents],
                 next_cursor=(
                     (
                         _severity_cursor(incidents[-1])
@@ -292,15 +283,28 @@ class IncidentService:
         self,
         principal: Principal,
         incident_id: UUID,
-        body: IncidentPatch,
+        body: IncidentPatchDTO,
         version: int,
-    ) -> IncidentView:
-        values = validate_patch(body.model_dump(exclude_unset=True))
+        authorization: str,
+    ) -> IncidentDetailsDTO:
+        values = validate_patch(dict(body))
         grant = await self._access.require(
             principal, await self._project_id(incident_id), "incident.manage"
         )
+        service_ids = values.get("service_ids")
+        if service_ids is not None:
+            async with self._sessions() as session:
+                incident = await UnitOfWork(session).incidents.get(incident_id)
+                if incident is None:
+                    raise IncidentNotFound
+                environment_id = incident.environment_id
+            await self._catalog.validate(
+                grant.project_id, environment_id, service_ids, authorization
+            )
         async with self._sessions.begin() as session:
-            repo = IncidentRepository(session)
+            uow = UnitOfWork(session)
+            repo = uow.incidents
+            await uow.tombstones.require_active(grant.project_id)
             incident = await repo.get(incident_id, lock=True)
             if incident is None:
                 raise IncidentNotFound
@@ -327,18 +331,21 @@ class IncidentService:
                         )
             incident.version += 1
             incident.updated_at = datetime.now(UTC)
-            await repo.add_timeline(
+            uow.timeline.add_entry(
                 incident.id, "incident.updated", "Инцидент изменён", ", ".join(values)
             )
-            await session.flush()
-            view = await self._view(repo, incident)
+            await uow.flush()
+            view = await repo.details(incident)
             await self._event(
-                session,
+                uow,
                 incident,
                 "incident.updated",
                 principal.user_id,
                 grant.lifecycle_version,
-                {"incident": view.model_dump(mode="json"), "changed": list(values)},
+                {
+                    "incident": _incident_snapshot.dump_python(view, mode="json"),
+                    "changed": list(values),
+                },
             )
             return view
 
@@ -346,13 +353,31 @@ class IncidentService:
         self,
         principal: Principal,
         incident_id: UUID,
-        body: IncidentStatusChange,
-    ) -> IncidentView:
+        body: ChangeIncidentStatusDTO,
+        key: str | None = None,
+    ) -> IncidentDetailsDTO:
         grant = await self._access.require(
             principal, await self._project_id(incident_id), "incident.manage"
         )
+        if key is not None and (not key or len(key) > 200):
+            raise InvalidRequestError("Нужен Idempotency-Key длиной до 200 символов")
+        digest = None if key is None else request_hash(incident_id, asdict(body))
+        row = None
         async with self._sessions.begin() as session:
-            repo = IncidentRepository(session)
+            uow = UnitOfWork(session)
+            repo = uow.incidents
+            await uow.tombstones.require_active(grant.project_id)
+            if key is not None:
+                assert digest is not None
+                row, fresh = await uow.idempotency_keys.reserve(
+                    grant.project_id, principal.user_id, "incident.status", key, digest
+                )
+                if row.request_hash != digest:
+                    raise IdempotencyConflict
+                if not fresh:
+                    if row.response is None:
+                        raise IncidentConflict("Незавершённый повтор запроса")
+                    return _incident_snapshot.validate_python(row.response["incident"])
             incident = await repo.get(incident_id, lock=True)
             if incident is None:
                 raise IncidentNotFound
@@ -369,14 +394,17 @@ class IncidentService:
                 incident.updated_at = datetime.now(UTC)
                 incident.version += 1
                 await repo.add_change(incident.id, principal.user_id, "status", previous, target)
-                await repo.add_timeline(
+                uow.timeline.add_entry(
                     incident.id,
                     "incident.resolved" if target == "resolved" else "incident.reopened",
                     "Инцидент закрыт" if target == "resolved" else "Инцидент открыт повторно",
                     body.comment or "",
                 )
-            await session.flush()
-            view = await self._view(repo, incident)
+            await uow.flush()
+            view = await repo.details(incident)
+            payload = _incident_snapshot.dump_python(view, mode="json")
+            if key is not None and row is not None:
+                row.response = {"incident": payload}
             if changed:
                 event_type = "incident.resolved" if target == "resolved" else "incident.updated"
                 data = (
@@ -386,16 +414,16 @@ class IncidentService:
                         "resolved_at": incident.resolved_at.isoformat(),
                     }
                     if target == "resolved" and incident.resolved_at is not None
-                    else {"incident": view.model_dump(mode="json"), "changed": ["status"]}
+                    else {"incident": payload, "changed": ["status"]}
                 )
                 await self._event(
-                    session, incident, event_type, principal.user_id, grant.lifecycle_version, data
+                    uow, incident, event_type, principal.user_id, grant.lifecycle_version, data
                 )
                 if target == "resolved":
                     live = MessageV1.event(
                         "incident.updated",
                         "incidents",
-                        {"incident": view.model_dump(mode="json"), "changed": ["status"]},
+                        {"incident": payload, "changed": ["status"]},
                         project_id=incident.project_id,
                         aggregate_type="incident",
                         aggregate_id=incident.id,
@@ -403,8 +431,7 @@ class IncidentService:
                         lifecycle_version=grant.lifecycle_version,
                         actor=Actor(kind="user", id=str(principal.user_id)),
                     )
-                    await self._writer.add(
-                        session,
+                    await uow.enqueue(
                         live,
                         Destination.live("incidents", live_project(incident.project_id)),
                     )
@@ -417,32 +444,90 @@ class IncidentService:
         *,
         limit: int = 50,
         cursor: str | None = None,
-    ) -> TimelinePage:
-        await self._access.require(principal, await self._project_id(incident_id), "project.read")
+    ) -> PageDTO[TimelineEntryDTO]:
+        grant = await self._access.require(
+            principal, await self._project_id(incident_id), "project.read"
+        )
         async with self._sessions() as session:
-            repo = IncidentRepository(session)
+            uow = UnitOfWork(session)
+            repo = uow.incidents
             incident = await repo.get(incident_id)
             if incident is None:
                 raise IncidentNotFound
-            rows = await repo.timeline(incident_id, limit + 1, _read_cursor(cursor))
-            has_more = len(rows) > limit
-            items = [TimelineView.model_validate(item) for item in rows[:limit]]
-            return TimelinePage(
+            if grant.has("report.read"):
+                rows = await uow.timeline.for_incident(incident_id, limit + 1, _read_cursor(cursor))
+                has_more = len(rows) > limit
+                items = [TimelineEntryDTO.from_orm(item) for item in rows[:limit]]
+            else:
+                milestones = await uow.timeline.milestones(
+                    incident_id, limit + 1, _read_cursor(cursor)
+                )
+                has_more = len(milestones) > limit
+                items = [self._milestone_view(item) for item in milestones[:limit]]
+            return PageDTO(
                 items=items,
                 next_cursor=_timeline_cursor(items[-1]) if has_more else None,
             )
+
+    @staticmethod
+    def _milestone_view(entry: TimelineMilestoneDTO) -> TimelineEntryDTO:
+        match entry.event_type:
+            case TimelineMilestone.INCIDENT_CREATED:
+                title = "Инцидент создан"
+            case TimelineMilestone.INCIDENT_UPDATED:
+                title = "Инцидент изменён"
+            case TimelineMilestone.INCIDENT_RESOLVED:
+                title = "Инцидент закрыт"
+            case TimelineMilestone.INCIDENT_REOPENED:
+                title = "Инцидент открыт повторно"
+            case TimelineMilestone.INVESTIGATION_CREATED:
+                title = "Расследование запущено"
+            case TimelineMilestone.INVESTIGATION_FINISHED:
+                title = "Расследование завершено"
+            case TimelineMilestone.REVIEW_CREATED:
+                title = "Review добавлен"
+        return TimelineEntryDTO(
+            id=entry.id,
+            incident_id=entry.incident_id,
+            investigation_id=entry.investigation_id,
+            event_type=entry.event_type,
+            title=title,
+            description="",
+            service_ids=[],
+            source={"source_type": "manual"},
+            causality="observed",
+            occurred_at=entry.occurred_at,
+        )
 
     async def add_review(
         self,
         principal: Principal,
         incident_id: UUID,
-        body: ReviewCreate,
-    ) -> ReviewView:
+        body: CreateReviewDTO,
+        key: str | None = None,
+    ) -> ReviewDTO:
         grant = await self._access.require(
             principal, await self._project_id(incident_id), "review.write"
         )
+        if key is not None and (not key or len(key) > 200):
+            raise InvalidRequestError("Нужен Idempotency-Key длиной до 200 символов")
+        digest = None if key is None else request_hash(incident_id, asdict(body))
+        row = None
         async with self._sessions.begin() as session:
-            repo = IncidentRepository(session)
+            uow = UnitOfWork(session)
+            repo = uow.incidents
+            await uow.tombstones.require_active(grant.project_id)
+            if key is not None:
+                assert digest is not None
+                row, fresh = await uow.idempotency_keys.reserve(
+                    grant.project_id, principal.user_id, "review.create", key, digest
+                )
+                if row.request_hash != digest:
+                    raise IdempotencyConflict
+                if not fresh:
+                    if row.response is None:
+                        raise IncidentConflict("Незавершённый повтор запроса")
+                    return _review_snapshot.validate_python(row.response["review"])
             incident = await repo.get(incident_id, lock=True)
             if incident is None:
                 raise IncidentNotFound
@@ -458,7 +543,7 @@ class IncidentService:
             }:
                 raise IncidentConflict("Review возможен после окончания расследования")
             if body.decision == "corrected" and not body.corrected_root_cause:
-                raise ValueError("Для исправления нужна причина")
+                raise InvalidRequestError("Для исправления нужна причина")
             review = Review(
                 incident_id=incident_id,
                 investigation_id=body.investigation_id,
@@ -467,24 +552,27 @@ class IncidentService:
                 corrected_root_cause=body.corrected_root_cause,
                 comment=body.comment,
             )
-            session.add(review)
-            await session.flush()
-            await repo.add_timeline(
+            uow.reviews.add(review)
+            await uow.flush()
+            uow.timeline.add_entry(
                 incident_id,
                 "review.created",
                 "Review добавлен",
                 body.comment,
                 investigation_id=body.investigation_id,
             )
-            await session.flush()
-            view = ReviewView.model_validate(review)
+            await uow.flush()
+            view = ReviewDTO.from_orm(review)
+            payload = _review_snapshot.dump_python(view, mode="json")
+            if row is not None:
+                row.response = {"review": payload}
             await self._event(
-                session,
+                uow,
                 incident,
                 "review.created",
                 principal.user_id,
                 grant.lifecycle_version,
-                {"review": view.model_dump(mode="json")},
+                {"review": payload},
             )
             return view
 
@@ -495,20 +583,21 @@ class IncidentService:
         *,
         limit: int = 50,
         cursor: str | None = None,
-    ) -> ReviewPage:
+    ) -> PageDTO[ReviewDTO]:
         await self._access.require(principal, await self._project_id(incident_id), "report.read")
         async with self._sessions() as session:
-            repo = IncidentRepository(session)
+            uow = UnitOfWork(session)
+            repo = uow.incidents
             incident = await repo.get(incident_id)
             if incident is None:
                 raise IncidentNotFound
-            rows = await repo.reviews(incident_id, limit + 1, _read_cursor(cursor))
+            rows = await uow.reviews.for_incident(incident_id, limit + 1, _read_cursor(cursor))
             has_more = len(rows) > limit
-            items = [ReviewView.model_validate(item) for item in rows[:limit]]
+            items = [ReviewDTO.from_orm(item) for item in rows[:limit]]
             next_cursor = None
             if has_more:
                 data = [items[-1].created_at.isoformat(), str(items[-1].id)]
                 next_cursor = (
                     base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
                 )
-            return ReviewPage(items=items, next_cursor=next_cursor)
+            return PageDTO(items=items, next_cursor=next_cursor)

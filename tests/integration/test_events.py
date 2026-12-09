@@ -9,14 +9,13 @@ from aiip_kit.access.model import Principal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from src.api.ai_callbacks.schemas import InvestigationEventIn
-from src.api.ai_callbacks.service import CallbackService
-from src.api.incidents.schemas import IncidentCreate
-from src.api.incidents.service import IncidentService
-from src.api.investigations.schemas import InvestigationCreate
+from src.api.incidents.dto import CreateIncidentDTO
 from src.api.investigations.service import InvestigationService
 from src.api.reports.service import ReportService
+from src.core.ai.schemas import InvestigationEventIn
 from src.core.db.models import InvestigationEvent, outbox
+from tests.support.catalog import FakeCatalog
+from tests.support.projects import callback_service, incident_service
 
 
 @pytest.mark.asyncio
@@ -39,9 +38,9 @@ async def test_events_pagination_and_report_permission() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await IncidentService(sessions, access).create(
+                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
                     principal,
-                    IncidentCreate(
+                    CreateIncidentDTO(
                         title="Event replay",
                         project_id=project_id,
                         environment_id=environment_id,
@@ -49,9 +48,10 @@ async def test_events_pagination_and_report_permission() -> None:
                         severity="high",
                         detected_at=datetime.now(UTC),
                     ),
+                    "Bearer test",
                 )
                 run = await InvestigationService(sessions, access).start(
-                    principal, incident.id, InvestigationCreate(), "events"
+                    principal, incident.id, None, "events"
                 )
                 async with sessions.begin() as session:
                     for sequence in (1, 2, 3):
@@ -67,14 +67,14 @@ async def test_events_pagination_and_report_permission() -> None:
                         )
                 reports = ReportService(sessions, access)
                 first = await reports.events(principal, run.id, after_sequence=0, limit=2)
-                assert [item["sequence"] for item in first["items"]] == [1, 2]
-                assert first["next_cursor"] == "2"
+                assert [item["sequence"] for item in first.items] == [1, 2]
+                assert first.next_cursor == "2"
                 second = await reports.events(
-                    principal, run.id, after_sequence=int(first["next_cursor"]), limit=2
+                    principal, run.id, after_sequence=int(first.next_cursor), limit=2
                 )
-                assert [item["sequence"] for item in second["items"]] == [3]
-                assert second["next_cursor"] is None
-                ack = await CallbackService(sessions).event(
+                assert [item["sequence"] for item in second.items] == [3]
+                assert second.next_cursor is None
+                ack = await callback_service(sessions).event(
                     InvestigationEventIn(
                         schema_version="1.0",
                         event_id=uuid7(),
@@ -84,7 +84,7 @@ async def test_events_pagination_and_report_permission() -> None:
                         type="investigation.progress",
                         occurred_at=datetime.now(UTC),
                         data={"current_step": 1},
-                    )
+                    ).to_dto()
                 )
                 assert ack.accepted
                 async with sessions() as session:

@@ -3,15 +3,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from src.core.ai.schemas import ExecutionBudget
+
 
 class InvestigationCreate(BaseModel):
     context_note: str | None = Field(default=None, max_length=2000)
-
-
-class ExecutionBudget(BaseModel):
-    max_steps: int = Field(default=20, ge=1, le=20)
-    max_tool_calls: int = Field(default=40, ge=1, le=40)
-    timeout_seconds: int = Field(default=1200, ge=1, le=1200)
 
 
 class InvestigationView(BaseModel):

@@ -1,6 +1,7 @@
 import pytest
 
-from src.api.incidents.rules import IncidentConflict, resolve_status, validate_patch
+from src.api.incidents.rules import resolve_status, validate_patch
+from src.core.errors import IncidentConflict
 
 
 @pytest.mark.case(id="INC-MAN-001")

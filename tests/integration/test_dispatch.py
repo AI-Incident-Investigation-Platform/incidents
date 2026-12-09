@@ -9,14 +9,15 @@ from aiip_kit.access.model import Principal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from src.api.incidents.schemas import IncidentCreate
-from src.api.incidents.service import IncidentService
-from src.api.investigations.schemas import InvestigationCreate
+from src.api.incidents.dto import CreateIncidentDTO
 from src.api.investigations.service import InvestigationService
-from src.core.ai_client import FakeAiClient
-from src.core.db.investigation_repository import InvestigationRepository
+from src.core.ai.client import FakeAiClient
 from src.core.db.models import Incident, InvestigationResult, outbox
+from src.core.db.repositories.investigation import InvestigationRepository
 from src.worker.dispatch import DispatchWorker
+from tests.support.ai import report
+from tests.support.catalog import FakeCatalog
+from tests.support.projects import callback_service, incident_service
 
 
 @pytest.mark.asyncio
@@ -39,9 +40,9 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await IncidentService(sessions, access).create(
+                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
                     principal,
-                    IncidentCreate(
+                    CreateIncidentDTO(
                         title="CPU high",
                         project_id=project_id,
                         environment_id=environment_id,
@@ -49,13 +50,14 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                         severity="high",
                         detected_at=datetime.now(UTC),
                     ),
+                    "Bearer test",
                 )
                 run = await InvestigationService(sessions, access).start(
-                    principal, incident.id, InvestigationCreate(), "lost-response"
+                    principal, incident.id, None, "lost-response"
                 )
                 ai = FakeAiClient()
                 ai.lose_start_response = True
-                worker = DispatchWorker(sessions, ai)
+                worker = DispatchWorker(sessions, ai, callback_service(sessions))
                 assert await worker.run_once()
                 async with sessions.begin() as session:
                     row = await InvestigationRepository(session).get(run.id)
@@ -66,6 +68,32 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                     row = await InvestigationRepository(session).get(run.id)
                     assert row is not None and row.admission_state == "admitted"
                 assert len(ai.starts) == 1
+
+                ai.results[run.id] = {
+                    "schema_version": "1.0",
+                    "event_id": str(uuid7()),
+                    "investigation_id": str(run.id),
+                    "incident_id": str(incident.id),
+                    "status": "inconclusive",
+                    "finished_at": datetime.now(UTC).isoformat(),
+                    "report": report(
+                        incident.id,
+                        run.id,
+                        outcome="inconclusive",
+                        summary="Недостаточно данных",
+                        root_cause=None,
+                    ).model_dump(mode="json"),
+                    "hypotheses": [],
+                    "evidence": [],
+                    "timeline": [],
+                }
+                assert await worker.run_once()
+                assert not await worker.run_once()
+                async with sessions() as session:
+                    result = await session.get(InvestigationResult, run.id)
+                    current = await session.get(Incident, incident.id)
+                    assert result is not None and result.status == "inconclusive"
+                    assert current is not None and current.status == "awaiting_review"
             finally:
                 await transaction.rollback()
     finally:
@@ -92,9 +120,9 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await IncidentService(sessions, access).create(
+                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
                     principal,
-                    IncidentCreate(
+                    CreateIncidentDTO(
                         title="Cancel uncertain start",
                         project_id=project_id,
                         environment_id=environment_id,
@@ -102,14 +130,13 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
                         severity="high",
                         detected_at=datetime.now(UTC),
                     ),
+                    "Bearer test",
                 )
                 service = InvestigationService(sessions, access)
-                run = await service.start(
-                    principal, incident.id, InvestigationCreate(), "cancel-unknown"
-                )
+                run = await service.start(principal, incident.id, None, "cancel-unknown")
                 ai = FakeAiClient()
                 ai.lose_start_response = True
-                worker = DispatchWorker(sessions, ai)
+                worker = DispatchWorker(sessions, ai, callback_service(sessions))
                 assert await worker.run_once()
                 await service.cancel(principal, run.id)
                 assert await worker.run_once()
@@ -117,9 +144,11 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
                 async with sessions() as session:
                     row = await InvestigationRepository(session).get(run.id)
                     assert row is not None and row.cancel_delivered_at is not None
-                second_incident = await IncidentService(sessions, access).create(
+                second_incident = await incident_service(
+                    sessions, access, catalog=FakeCatalog()
+                ).create(
                     principal,
-                    IncidentCreate(
+                    CreateIncidentDTO(
                         title="Start never admitted",
                         project_id=project_id,
                         environment_id=environment_id,
@@ -127,9 +156,10 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
                         severity="high",
                         detected_at=datetime.now(UTC),
                     ),
+                    "Bearer test",
                 )
                 second = await service.start(
-                    principal, second_incident.id, InvestigationCreate(), "cancel-not-found"
+                    principal, second_incident.id, None, "cancel-not-found"
                 )
                 async with sessions.begin() as session:
                     row = await InvestigationRepository(session).get(second.id)
@@ -173,9 +203,9 @@ async def test_deadline_closes_attempt_and_releases_incident() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await IncidentService(sessions, access).create(
+                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
                     principal,
-                    IncidentCreate(
+                    CreateIncidentDTO(
                         title="AI deadline",
                         project_id=project_id,
                         environment_id=environment_id,
@@ -183,15 +213,16 @@ async def test_deadline_closes_attempt_and_releases_incident() -> None:
                         severity="high",
                         detected_at=datetime.now(UTC),
                     ),
+                    "Bearer test",
                 )
                 service = InvestigationService(sessions, access)
-                run = await service.start(principal, incident.id, InvestigationCreate(), "timeout")
+                run = await service.start(principal, incident.id, None, "timeout")
                 async with sessions.begin() as session:
                     row = await InvestigationRepository(session).get(run.id)
                     assert row is not None
                     row.deadline = datetime.now(UTC) - timedelta(seconds=1)
                 ai = FakeAiClient()
-                worker = DispatchWorker(sessions, ai)
+                worker = DispatchWorker(sessions, ai, callback_service(sessions))
                 assert await worker.run_once()
                 assert not await worker.run_once()
                 assert ai.starts == []

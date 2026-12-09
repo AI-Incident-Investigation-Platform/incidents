@@ -1,6 +1,7 @@
 import pytest
 
-from src.api.investigations.rules import InvestigationConflict, next_attempt, retry_allowed
+from src.api.investigations.rules import next_attempt, retry_allowed
+from src.core.errors import InvestigationConflict
 
 
 @pytest.mark.case(id="INC-INV-001")

@@ -1,9 +1,7 @@
+from src.core.db.enums import TERMINAL_INVESTIGATION_STATUSES
+from src.core.errors import InvestigationConflict
+
 ACTIVE = frozenset({"pending", "running"})
-TERMINAL = frozenset({"completed", "inconclusive", "failed", "timed_out", "canceled"})
-
-
-class InvestigationConflict(Exception):
-    pass
 
 
 def next_attempt(history: list[tuple[str, int]]) -> int:
@@ -13,4 +11,4 @@ def next_attempt(history: list[tuple[str, int]]) -> int:
 
 
 def retry_allowed(status: str) -> bool:
-    return status in TERMINAL
+    return status in TERMINAL_INVESTIGATION_STATUSES

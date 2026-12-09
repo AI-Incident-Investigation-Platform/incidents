@@ -37,7 +37,7 @@ def test_episode_expires_even_if_same_key_arrives_later() -> None:
     assert not same_episode(now - timedelta(seconds=1), now)
 
 
-@pytest.mark.case(id="INC-ALT-006")
+@pytest.mark.case(id="INC-ALT-010")
 def test_rule_priority_and_selected_correlation_labels() -> None:
     project_id, environment_id = uuid7(), uuid7()
     alert = AlertData(

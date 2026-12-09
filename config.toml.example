@@ -1,0 +1,21 @@
+[service]
+port = 8006
+worker_shutdown_seconds = 5
+worker_cancel_seconds = 5
+
+[auth]
+client_id = "incidents"
+client_secret = "выдаёт make client name=incidents в auth"
+
+[projects]
+url = "http://projects.apps:8003"
+
+[ai_backend]
+url = "http://ai-backend.apps:8000"
+
+[database]
+postgres_host = "postgres"
+postgres_port = 5432
+postgres_db = "incidents"
+postgres_username = "incidents"
+postgres_password = "change-me"

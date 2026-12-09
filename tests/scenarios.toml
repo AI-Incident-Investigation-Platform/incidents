@@ -1,8 +1,62 @@
 [[scenario]]
+id = "INC-AUTH-001"
+title = "Чтение инцидента и истории использует куку и не принимает один Bearer"
+layer = "unit"
+domain = "auth"
+
+[[scenario]]
+id = "INC-AUTH-002"
+title = "Изменяющие запросы не проходят без разрешённого Origin"
+layer = "unit"
+domain = "auth"
+
+[[scenario]]
 id = "INC-DB-001"
 title = "Схема содержит все таблицы владельца инцидентов"
 layer = "unit"
 domain = "db"
+
+[[scenario]]
+id = "INC-ARCH-001"
+title = "Конфиг, модели, DTO и репозитории находятся в выделенных пакетах core"
+layer = "unit"
+domain = "architecture"
+
+[[scenario]]
+id = "INC-ARCH-002"
+title = "DB DTO не зависят от HTTP, ORM и Pydantic"
+layer = "unit"
+domain = "architecture"
+
+[[scenario]]
+id = "INC-ARCH-003"
+title = "Исходники, тесты и Alembic не импортируют прежние плоские модули"
+layer = "unit"
+domain = "architecture"
+
+[[scenario]]
+id = "INC-ARCH-004"
+title = "UoW разделяет одну сессию между репозиториями и явно завершает транзакцию"
+layer = "unit"
+domain = "architecture"
+
+[[scenario]]
+id = "INC-ARCH-005"
+title = "DB DTO квитанции хранит неизменяемый снимок без связи с ORM"
+layer = "unit"
+domain = "architecture"
+
+[[scenario]]
+id = "INC-ARCH-006"
+title = "Сервисы и воркеры обращаются к данным через UoW без прямых SQL-операций"
+layer = "unit"
+domain = "architecture"
+
+[[scenario]]
+id = "INC-ARCH-007"
+title = "Импорты направлены от API и воркеров к core, домены и callback не зависят от чужих HTTP-схем"
+layer = "unit"
+domain = "architecture"
 
 [[scenario]]
 id = "INC-DB-002"
@@ -90,6 +144,12 @@ domain = "alerts"
 
 [[scenario]]
 id = "INC-ALT-006"
+title = "Квитанция выкатки приходит из внутреннего контура projects и закрыта своим проектом"
+layer = "integration"
+domain = "alerts"
+
+[[scenario]]
+id = "INC-ALT-010"
 title = "Правило выбирается по приоритету и контролирует корреляцию и автостарт"
 layer = "unit"
 domain = "alerts"
@@ -119,6 +179,18 @@ layer = "unit"
 domain = "investigations"
 
 [[scenario]]
+id = "INC-BUILD-006"
+title = "Ошибка любой стадии pipeline не маскируется успешной apply"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
+id = "INC-BUILD-007"
+title = "Параллельный up выполняет стадии по порядку и останавливается на ошибке"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
 id = "INC-INV-002"
 title = "Retry создаёт следующий номер попытки"
 layer = "unit"
@@ -132,13 +204,13 @@ domain = "investigations"
 
 [[scenario]]
 id = "INC-AI-001"
-title = "Первый итог побеждает, Review не меняет RCA"
+title = "Первый итог побеждает, terminal виден только после итога, Review не меняет RCA"
 layer = "integration"
 domain = "ai"
 
 [[scenario]]
 id = "INC-AI-002"
-title = "Потерянный Start подтверждается readback без новой попытки"
+title = "Потерянный Start подтверждается без новой попытки, потерянный итог восстанавливается"
 layer = "integration"
 domain = "ai"
 
@@ -165,3 +237,271 @@ id = "INC-DEL-001"
 title = "Удаление проекта очищает данные и сохраняет подтверждение при повторе"
 layer = "integration"
 domain = "cleanup"
+
+[[scenario]]
+id = "INC-CLN-001"
+title = "Cleanup удаляет цепочку из 501 Retry, сохраняя чужой проект и один ответ"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-CLN-002"
+title = "Конкурентное другое тело команды не оставляет tombstone или удалений"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-CLN-003"
+title = "После прерывания cleanup резервирование сохраняется и повтор завершает удаление"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-CLN-004"
+title = "Одинаковые конкурентные доставки cleanup создают одно подтверждение"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-BUILD-001"
+title = "Ошибка сборки или импорта не обновляет тег образа"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
+id = "INC-BUILD-002"
+title = "Успешная сборка и импорт записывают новый тег"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
+id = "INC-BUILD-003"
+title = "Ошибка генерации не оставляет частичный конфиг"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
+id = "INC-BUILD-004"
+title = "Существующий конфиг не перезаписывается"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
+id = "INC-BUILD-005"
+title = "Успешная генерация создаёт закрытый конфиг без временных файлов"
+layer = "unit"
+domain = "build"
+
+[[scenario]]
+id = "INC-TEST-001"
+title = "Unit-тестам запрещены соединения и DNS-запросы"
+layer = "unit"
+domain = "testing"
+
+[[scenario]]
+id = "INC-INV-004"
+title = "Cancel, Retry и ответ отмены после блокировки видят состояние другой сессии"
+layer = "integration"
+domain = "investigations"
+
+[[scenario]]
+id = "INC-TEST-002"
+title = "Приложение в тестах получает только тестовые адреса и секреты"
+layer = "unit"
+domain = "testing"
+
+[[scenario]]
+id = "INC-TEST-003"
+title = "Выбор корня запускает контейнеры, унаследованные тестовые URL отбрасываются"
+layer = "unit"
+domain = "testing"
+[[scenario]]
+id = "INC-ACL-001"
+title = "Timeline без report.read отдаёт только обезличенные вехи, Review и replay защищены"
+layer = "integration"
+domain = "access"
+
+[[scenario]]
+id = "INC-ACL-002"
+title = "Пагинация фильтрует материалы до LIMIT и учитывает отзыв report.read"
+layer = "integration"
+domain = "access"
+[[scenario]]
+id = "INC-AI-006"
+title = "Start повторяется с сохранённым телом после PATCH и потерянного ответа, Retry создаёт новый снимок"
+layer = "integration"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-007"
+title = "Нет снимка Start или его ID неверен — запрос не отправляется и lease не фиксируется"
+layer = "integration"
+domain = "ai"
+[[scenario]]
+id = "INC-DEL-002"
+title = "Локальная tombstone блокирует все API-записи и dispatch при ещё разрешающем ACL"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-DEL-003"
+title = "Writer до tombstone завершается перед cleanup, который удаляет его данные и outbox"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-DEL-004"
+title = "Удаляемый проект не блокирует dispatch Start, Result, Cancel и Timeout активного проекта"
+layer = "integration"
+domain = "cleanup"
+[[scenario]]
+id = "INC-AI-008"
+title = "AI-итог принимает полный граф артефактов и RCA согласно terminal-статусу"
+layer = "unit"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-009"
+title = "Неверные поля, чужие ID, неизвестные ссылки и дубли AI-артефактов отклоняются"
+layer = "unit"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-010"
+title = "AI-событие принимает только контрактный тип и положительный целочисленный sequence"
+layer = "unit"
+domain = "ai"
+[[scenario]]
+id = "INC-AI-011"
+title = "Невалидный callback и readback до deadline не сохраняют terminal, RCA, артефакты и outbox"
+layer = "integration"
+domain = "ai"
+[[scenario]]
+id = "INC-AI-012"
+title = "Полный RCA, гипотезы, Evidence, timeline и outbox фиксируются атомарно через callback"
+layer = "integration"
+domain = "ai"
+[[scenario]]
+id = "INC-RUN-001"
+title = "Частичный отказ startup закрывает все уже созданные ресурсы"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-002"
+title = "Ошибка одного closer не прерывает закрытие остальных ресурсов"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-003"
+title = "Readiness учитывает startup, собственные зависимости и shutdown"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-004"
+title = "Падение или неожиданное завершение worker снимает readiness, но не liveness"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-005"
+title = "Shutdown отменяет зависший worker после срока graceful stop"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-006"
+title = "Worker, игнорирующий отмену, даёт явный ограниченный по времени отказ shutdown"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-007"
+title = "Uvicorn запускает единственное приложение с обязательным lifespan, ресурсы создаются при старте"
+layer = "unit"
+domain = "runtime"
+[[scenario]]
+id = "INC-RUN-008"
+title = "Runtime проходит startup, readiness и shutdown на настоящих тестовых PostgreSQL, Dragonfly и RabbitMQ"
+layer = "integration"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-009"
+title = "OpenAPI приложения описывает публичные и внутренние операции, health и форму 422"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-010"
+title = "Отказ при создании ресурса закрывает ранее созданные ресурсы"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-REV-003"
+title = "Повторный Review с тем же Idempotency-Key и телом возвращает тот же объект без дублей"
+layer = "integration"
+domain = "reviews"
+
+[[scenario]]
+id = "INC-REV-004"
+title = "Тот же Idempotency-Key с другим телом Review даёт конфликт и не дублирует запись"
+layer = "integration"
+domain = "reviews"
+
+[[scenario]]
+id = "INC-REV-005"
+title = "Review без ключа добавляет отдельные записи (append-only)"
+layer = "integration"
+domain = "reviews"
+
+[[scenario]]
+id = "INC-RES-001"
+title = "Повторный Resolve с тем же ключом возвращает сохранённый вид и не дублирует timeline"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-RES-002"
+title = "Повтор Resolve читает сохранённый HTTP-снимок без изменения инцидента и outbox"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-INV-010"
+title = "Локальный Cancel pending-попытки оставляет согласованный timeline, статус и updated_at инцидента"
+layer = "integration"
+domain = "investigations"
+
+[[scenario]]
+id = "INC-MAN-007"
+title = "Create отклоняет чужое окружение, чужой сервис, сервис другого окружения и недоступный projects без side effects"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-MAN-008"
+title = "Create принимает собственные окружение и сервисы проекта"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-ERR-001"
+title = "Ошибки возвращают контрактный конверт Problem с code, message, request_id и заголовком X-Request-ID"
+layer = "unit"
+domain = "errors"
+
+[[scenario]]
+id = "INC-ERR-002"
+title = "Конфликты и ошибки валидации следуют тому же конверту, без текста сторонних исключений"
+layer = "unit"
+domain = "errors"
+
+[[scenario]]
+id = "INC-ERR-003"
+title = "Ответ 500 сохраняет входящий или созданный X-Request-ID в заголовке и теле"
+layer = "unit"
+domain = "errors"

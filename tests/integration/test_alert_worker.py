@@ -1,5 +1,6 @@
 import os
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from urllib.parse import urlparse
 from uuid import uuid7
 
@@ -18,6 +19,7 @@ from src.core.db.models import (
     Investigation,
     ProjectConfig,
 )
+from src.worker.alerts.consumer import handle_alert_command
 from src.worker.alerts.service import AlertWorker
 
 
@@ -93,12 +95,12 @@ async def test_alert_deduplication_and_new_episode() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                worker = AlertWorker(sessions)
+                handle = partial(handle_alert_command, AlertWorker(sessions))
                 receipt1, receipt2, receipt3 = (str(uuid7()) for _ in range(3))
                 first = command(receipt1, "event-1")
-                await worker.handle(first, 1)
-                await worker.handle(first, 2)
-                await worker.handle(command(receipt2, "event-1"), 1)
+                await handle(first, 1)
+                await handle(first, 2)
+                await handle(command(receipt2, "event-1"), 1)
                 async with sessions() as session:
                     accepted = await session.get(IngestReceipt, receipt1)
                     duplicate = await session.get(IngestReceipt, receipt2)
@@ -111,7 +113,7 @@ async def test_alert_deduplication_and_new_episode() -> None:
                     )
                     assert slot is not None
                     slot.episode_until = now - timedelta(seconds=1)
-                await worker.handle(command(receipt3, "event-2"), 1)
+                await handle(command(receipt3, "event-2"), 1)
                 async with sessions() as session:
                     later = await session.get(IngestReceipt, receipt3)
                     assert later is not None and later.status == "accepted"
@@ -174,7 +176,7 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                             },
                         )
                     )
-                worker = AlertWorker(sessions)
+                handle = partial(handle_alert_command, AlertWorker(sessions))
                 for number in (1, 2):
                     command = MessageV1.command(
                         "alert.received",
@@ -200,7 +202,7 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                         project_id=project_id,
                         lifecycle_version=1,
                     )
-                    await worker.handle(command, 1)
+                    await handle(command, 1)
                 async with sessions() as session:
                     incidents = (
                         await session.scalars(
@@ -215,20 +217,27 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                     assert len(incidents) == 1
                     assert incidents[0].status == "investigating"
                     assert len(runs) == 1 and runs[0].status == "pending"
+                    start_request = runs[0].snapshot["start_request"]
+                    assert start_request["investigation_id"] == str(runs[0].id)
+                    assert start_request["incident_id"] == str(incidents[0].id)
+                    assert start_request["alert_summary"] == "CPU high"
+                    assert start_request["service_ids"] == []
+                    assert start_request["budget"] == runs[0].budget
+                    assert start_request["detected_at"] == now.isoformat()
                 user_id, session_id = uuid7(), uuid7()
                 access = FakeAccessChecker()
                 access.allow(project_id, user_id, "project.read")
                 reports = ReportService(sessions, access)
                 principal = Principal(user_id=user_id, session_id=session_id)
                 first_page = await reports.alerts(principal, incidents[0].id, 1, None)
-                assert len(first_page["items"]) == 1
-                assert first_page["next_cursor"] is not None
+                assert len(first_page.items) == 1
+                assert first_page.next_cursor is not None
                 second_page = await reports.alerts(
-                    principal, incidents[0].id, 1, first_page["next_cursor"]
+                    principal, incidents[0].id, 1, first_page.next_cursor
                 )
-                assert len(second_page["items"]) == 1
-                assert second_page["next_cursor"] is None
-                assert first_page["items"][0]["id"] != second_page["items"][0]["id"]
+                assert len(second_page.items) == 1
+                assert second_page.next_cursor is None
+                assert first_page.items[0].id != second_page.items[0].id
             finally:
                 await transaction.rollback()
     finally:
@@ -253,16 +262,16 @@ async def test_expired_receipt_can_be_processed_by_fresh_delivery() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                worker = AlertWorker(sessions)
+                handle = partial(handle_alert_command, AlertWorker(sessions))
                 command = _alert_command(
                     project_id, environment_id, token_id, receipt_id, "event-1", now
                 )
                 expired = command.model_copy(update={"expires_at": now - timedelta(seconds=1)})
-                await worker.handle(expired, 1)
+                await handle(expired, 1)
                 async with sessions() as session:
                     receipt = await session.get(IngestReceipt, receipt_id)
                     assert receipt is not None and receipt.reason == "expired"
-                await worker.handle(
+                await handle(
                     _alert_command(
                         project_id, environment_id, token_id, receipt_id, "event-1", now
                     ),
@@ -297,9 +306,9 @@ async def test_resolved_incident_does_not_continue_correlation_slot() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                worker = AlertWorker(sessions)
+                handle = partial(handle_alert_command, AlertWorker(sessions))
                 first_id, next_id = uuid7(), uuid7()
-                await worker.handle(
+                await handle(
                     _alert_command(project_id, environment_id, token_id, first_id, "one", now),
                     1,
                 )
@@ -309,7 +318,7 @@ async def test_resolved_incident_does_not_continue_correlation_slot() -> None:
                     incident = await session.get(Incident, first.incident_id)
                     assert incident is not None
                     incident.status = "resolved"
-                await worker.handle(
+                await handle(
                     _alert_command(project_id, environment_id, token_id, next_id, "two", now),
                     1,
                 )

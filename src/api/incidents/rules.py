@@ -1,13 +1,11 @@
 from typing import Any
 
-
-class IncidentConflict(Exception):
-    pass
+from src.core.errors import IncidentConflict, InvalidRequestError
 
 
 def resolve_status(current: str, target: str, *, active_investigation: bool) -> str:
     if target not in {"open", "resolved"}:
-        raise ValueError("Недопустимый статус")
+        raise InvalidRequestError("Недопустимый статус")
     if target == "resolved" and current != "resolved" and active_investigation:
         raise IncidentConflict("Активное расследование мешает закрыть инцидент")
     if target == "open" and current != "resolved" and current != "open":
@@ -18,12 +16,12 @@ def resolve_status(current: str, target: str, *, active_investigation: bool) -> 
 def validate_patch(values: dict[str, Any]) -> dict[str, Any]:
     allowed = {"title", "description", "severity", "service_ids"}
     if not values or set(values) - allowed:
-        raise ValueError("Нет допустимых полей для изменения")
+        raise InvalidRequestError("Нет допустимых полей для изменения")
     if "title" in values:
         title = values["title"]
         if not isinstance(title, str) or not title.strip() or len(title) > 300:
-            raise ValueError("Заголовок должен содержать от 1 до 300 символов")
+            raise InvalidRequestError("Заголовок должен содержать от 1 до 300 символов")
         values["title"] = title.strip()
     if "severity" in values and values["severity"] not in {"critical", "high", "medium", "low"}:
-        raise ValueError("Недопустимая серьёзность")
+        raise InvalidRequestError("Недопустимая серьёзность")
     return values

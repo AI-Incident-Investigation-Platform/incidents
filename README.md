@@ -7,8 +7,11 @@
 ## Локальный запуск
 
 Нужны Python 3.14, `uv`, PostgreSQL, RabbitMQ, Dragonfly и доступ к `auth`,
-`projects`, AI Backend. Скопируйте `.env.example` в `.env`, укажите реальные
-адреса и секреты, затем:
+`projects`, AI Backend. Конфиг — `config.toml`: `make config` собирает его из
+`config.toml.example` и выдачи `make -C infra service name=incidents`; впиши
+`auth.client_secret` из `make client name=incidents` в auth. Для хоста
+`make run` и `make migrate` сами переопределяют адреса кластера на localhost,
+ config.toml не трогают:
 
 ```bash
 make upgrade
@@ -16,25 +19,34 @@ make run
 ```
 
 `make check` запускает Ruff и mypy; `make test`, `make test-integration` и
-`make test-all` запускают тесты. `make migrate MSG="описание"` создаёт
+`make test-all` запускают тесты. Unit работают без сети и Docker;
+integration сами поднимают отдельные PostgreSQL, Dragonfly и RabbitMQ
+через Testcontainers, применяют миграции только в тестовой БД и очищают
+данные между проверками. Нужен Docker; ошибка подготовки — отказ suite,
+а не пропуск integration. Переданные извне тестовые URL не используются.
+`make migrate MSG="описание"` создаёт
 автомиграцию после проверки моделей и текущих heads. Порт по умолчанию 8006.
 `GET /health` отвечает, когда жив HTTP процесс; `GET /ready` проверяет
-PostgreSQL и Dragonfly. Во время старта процесс также подключается к
+PostgreSQL, Dragonfly и состояние фоновых relay/dispatch. Во время старта
+процесс также подключается к
 RabbitMQ: без брокера API не поднимется. `/ready` не проверяет брокер или
 соседние HTTP сервисы.
+`python -m src` запускает `src.main:app`. Dishka создаёт ресурсы в ASGI
+lifespan при старте приложения.
+Обязательные настройки проверяются до открытия соединений. Частичный
+отказ startup закрывает созданные ресурсы; shutdown сначала останавливает
+workers, затем закрывает соединения и пулы. Сроки graceful stop и отмены —
+`service.worker_shutdown_seconds` и `service.worker_cancel_seconds`.
 
 ## k3d
 
 Образ и манифесты рассчитаны на кластер `aiip`, контекст `k3d-aiip` и
-namespace `apps`. Подготовьте отдельный env файл с адресами PostgreSQL,
-RabbitMQ и Dragonfly, доступными **из кластера**, и передайте его через
-`K8S_ENV_FILE`. Значения `localhost` из `.env.example` подходят только
-для запуска на хосте. Секрет `incidents` создаётся из этого файла;
-`AUTH_URL`, `PROJECTS_URL` и `AI_BACKEND_URL` заданы в Deployment через
-DNS сервисов, при необходимости измените манифест.
+namespace `apps`. Секрет `incidents` — тот же `config.toml` с адресами,
+доступными **из кластера**; Deployment и Job миграции монтируют его как
+`/app/config.toml`. В гит он не попадает.
 
 ```bash
-make up K8S_ENV_FILE=/path/to/incidents-k8s.env IMAGE=aiip-incidents:dev
+make up
 ```
 
 `make up` собирает и импортирует образ, обновляет Secret, выполняет Job
@@ -45,17 +57,20 @@ make up K8S_ENV_FILE=/path/to/incidents-k8s.env IMAGE=aiip-incidents:dev
 удаляется. Тег образа и секрет задавайте для конкретной среды; секреты
 в git не храните.
 
-Ingress маршрутизирует только публичные пути `/api/v1/incidents`,
-`/api/v1/investigations`, `/api/v1/evidence` и
+Ingress маршрутизирует только публичные пути `/api/v1/overview`,
+`/api/v1/incidents`, `/api/v1/investigations`, `/api/v1/evidence` и
 `/api/v1/ingest/receipts`. Внутренние callbacks и чтение отчёта доступны
 через `http://incidents.apps:8006`, без внешнего маршрута. Кластерную
 готовность и реальную доставку сообщений надо проверить в целевой среде.
+`ALLOWED_ORIGINS` — JSON-массив разрешённых браузерных origin для
+изменяющих запросов (по умолчанию HTTP и HTTPS на `localhost`).
 
 ## Документация
 
 - [Эндпоинты](docs/endpoints.md)
 - [Устройство и зависимости](docs/design.md)
 - [Требования и оставшаяся работа](docs/requirements.md)
+- [План рефакторинга и задачи](docs/refactoring-plan.md)
 
 Основной продуктовый контракт: [`backend/services/incidents.md`](../backend/services/incidents.md),
 топология сообщений: [`backend/messaging.md`](../backend/messaging.md).

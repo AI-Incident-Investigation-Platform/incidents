@@ -10,15 +10,17 @@ from aiip_kit.access.model import Principal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from src.api.auth import BrowserAuth
 from src.api.incidents.service import IncidentService
 from src.core.db.models import outbox
-from src.core.projects_topology import ProjectsTopology
-from src.main import create_app
+from src.core.projects.topology import ProjectsTopology
+from tests.support.app import app_with_dependencies
+from tests.support.catalog import CatalogTransport
 
 
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-MAN-006")
-async def test_manual_incident_create_patch_and_resolve() -> None:
+async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
     url = os.environ.get("AIIP_TEST_DATABASE_URL")
     if not url:
         pytest.skip("AIIP_TEST_DATABASE_URL is required")
@@ -30,7 +32,8 @@ async def test_manual_incident_create_patch_and_resolve() -> None:
     access = FakeAccessChecker()
     access.allow(project_id, user_id, "project.read", "incident.manage", "report.read")
 
-    async def authenticate(authorization: str | None) -> Principal:
+    async def authenticate(token: str | None) -> Principal:
+        assert token == "test-session"
         return principal
 
     def projects(request: httpx.Request) -> httpx.Response:
@@ -50,10 +53,23 @@ async def test_manual_incident_create_patch_and_resolve() -> None:
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
                 service = IncidentService(
-                    sessions, access, topology=ProjectsTopology(projects_http, "http://projects")
+                    sessions,
+                    access,
+                    topology=ProjectsTopology(projects_http, "http://projects"),
+                    catalog=CatalogTransport(
+                        [environment_id], [(service_id, environment_id)]
+                    ).client(),
                 )
-                transport = httpx.ASGITransport(app=create_app(service, authenticate))
-                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                app = app_with_dependencies(
+                    monkeypatch, {IncidentService: service, BrowserAuth: BrowserAuth(authenticate)}
+                )
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://test",
+                    cookies={"access_token": "test-session"},
+                    headers={"Origin": "http://localhost"},
+                ) as client:
                     created = await client.post(
                         "/api/v1/incidents",
                         json={
@@ -74,6 +90,16 @@ async def test_manual_incident_create_patch_and_resolve() -> None:
                     )
                     assert changed.status_code == 200, changed.text
                     assert changed.json()["version"] == 2
+                    assert changed.json()["description"] == "проверено"
+                    assert changed.json()["service_ids"] == [str(service_id)]
+                    cleared = await client.patch(
+                        f"/api/v1/incidents/{incident_id}",
+                        headers={"If-Match": "2"},
+                        json={"description": None},
+                    )
+                    assert cleared.status_code == 200, cleared.text
+                    assert cleared.json()["description"] is None
+                    assert cleared.json()["service_ids"] == [str(service_id)]
                     resolved = await client.patch(
                         f"/api/v1/incidents/{incident_id}/status", json={"status": "resolved"}
                     )
@@ -81,7 +107,7 @@ async def test_manual_incident_create_patch_and_resolve() -> None:
                     assert resolved.json()["status"] == "resolved"
                     timeline = await client.get(f"/api/v1/incidents/{incident_id}/timeline")
                     assert timeline.status_code == 200
-                    assert len(timeline.json()["items"]) == 3
+                    assert len(timeline.json()["items"]) == 4
                     timeline_page = await client.get(
                         f"/api/v1/incidents/{incident_id}/timeline", params={"limit": 1}
                     )
@@ -128,6 +154,10 @@ async def test_manual_incident_create_patch_and_resolve() -> None:
                             and body["data"]["incident"]["status"] == "resolved"
                         ]
                         assert len(live_resolved) == 1
+                        assert live_resolved[0]["data"] == {
+                            "incident": resolved.json(),
+                            "changed": ["status"],
+                        }
                     critical = await client.post(
                         "/api/v1/incidents",
                         json={
@@ -164,7 +194,6 @@ async def test_manual_incident_create_patch_and_resolve() -> None:
                             "project_id": str(project_id),
                             "environment_id": str(environment_id),
                         },
-                        headers={"Authorization": "Bearer test-session"},
                     )
                     assert overview.status_code == 200, overview.text
                     counts = overview.json()

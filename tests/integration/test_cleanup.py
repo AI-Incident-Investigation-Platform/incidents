@@ -11,12 +11,12 @@ from aiip_kit.messaging.message import MessageV1
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from src.api.incidents.schemas import IncidentCreate
-from src.api.incidents.service import IncidentService
-from src.api.investigations.schemas import InvestigationCreate
+from src.api.incidents.dto import CreateIncidentDTO
 from src.api.investigations.service import InvestigationService
 from src.core.db.models import Incident, ProjectTombstone, outbox
 from src.worker.cleanup import CleanupWorker
+from tests.support.catalog import FakeCatalog
+from tests.support.projects import incident_service
 
 
 @pytest.mark.asyncio
@@ -39,9 +39,9 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await IncidentService(sessions, access).create(
+                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
                     principal,
-                    IncidentCreate(
+                    CreateIncidentDTO(
                         title="Cleanup case",
                         project_id=project_id,
                         environment_id=environment_id,
@@ -49,9 +49,10 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                         severity="low",
                         detected_at=datetime.now(UTC),
                     ),
+                    "Bearer test",
                 )
                 await InvestigationService(sessions, access).start(
-                    principal, incident.id, InvestigationCreate(), "cleanup-start"
+                    principal, incident.id, None, "cleanup-start"
                 )
                 command = MessageV1.event(
                     "project.deleting",
@@ -73,9 +74,9 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                 with pytest.raises(InboxConflictError):
                     await worker.handle(corrupted_replay, 3)
                 with pytest.raises(ProjectNotFoundError):
-                    await IncidentService(sessions, access).create(
+                    await incident_service(sessions, access, catalog=FakeCatalog()).create(
                         principal,
-                        IncidentCreate(
+                        CreateIncidentDTO(
                             title="Late incident",
                             project_id=project_id,
                             environment_id=environment_id,
@@ -83,6 +84,7 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                             severity="low",
                             detected_at=datetime.now(UTC),
                         ),
+                        "Bearer test",
                     )
                 async with sessions() as session:
                     assert await session.get(Incident, incident.id) is None

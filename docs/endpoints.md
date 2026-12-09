@@ -8,14 +8,14 @@
 
 | Метод | Путь | Назначение |
 |---|---|---|
-| POST | `/api/v1/incidents` | Ручное создание |
+| POST | `/api/v1/incidents` | Ручное создание; проверяет принадлежность окружения и сервисов проекту |
 | GET | `/api/v1/incidents` | Список |
 | GET | `/api/v1/overview` | Счётчики проекта. `project_id` обязателен, `environment_id`, `from` и `to` необязательны |
-| GET, PATCH | `/api/v1/incidents/{id}` | Карточка и правка; PATCH требует `If-Match` |
-| PATCH | `/api/v1/incidents/{id}/status` | Resolve или Reopen |
+| GET, PATCH | `/api/v1/incidents/{id}` | Карточка и правка; PATCH требует `If-Match`, при смене `service_ids` проверяет каталог projects |
+| PATCH | `/api/v1/incidents/{id}/status` | Resolve или Reopen; поддерживает `Idempotency-Key` |
 | GET | `/api/v1/incidents/{id}/timeline` | Таймлайн |
 | GET | `/api/v1/incidents/{id}/alerts` | Алерты |
-| GET, POST | `/api/v1/incidents/{id}/reviews` | Список и добавление Review |
+| GET, POST | `/api/v1/incidents/{id}/reviews` | Список и добавление Review; POST поддерживает `Idempotency-Key` |
 | GET, POST | `/api/v1/incidents/{id}/investigations` | Попытки и Start |
 | GET | `/api/v1/investigations` | Список по проекту, статус и курсор |
 | GET | `/api/v1/investigations/{id}` | Одна попытка |
@@ -28,10 +28,29 @@
 | GET | `/api/v1/evidence/{id}` | Одно доказательство |
 | GET | `/api/v1/ingest/receipts/{id}` | Статус квитанции ingest |
 
-Публичные операции, кроме квитанций ingest, используют пользовательский
-`Authorization: Bearer` и права проекта. Квитанция принимает также
-`X-Ingest-Key`. Для Start и Retry нужен `Idempotency-Key`; детали ошибок
-и параметров запроса смотрите в OpenAPI текущей версии.
+Публичные операции используют пользовательскую HttpOnly-куку `access_token`
+и права проекта. Для изменяющих запросов нужен разрешённый `Origin`;
+запрос без `Origin` или с чужим `Origin` получает `403 security.origin_forbidden`.
+Квитанция принимает также `X-Ingest-Key`. Для Start и Retry нужен
+`Idempotency-Key`; для Review и Resolve он необязателен. Повтор с тем же
+ключом и телом возвращает сохранённый объект без новых записей, с другим
+телом — `409`; без ключа Review добавляет отдельную запись, Resolve не
+меняет уже установленный статус. Детали ошибок
+и параметров запроса смотрите в OpenAPI текущей версии. В ответе с конвертом
+`Problem`, включая неожиданный `500`, `error.request_id` совпадает с
+заголовком `X-Request-ID`. Сервис использует входящий идентификатор или
+создаёт его, если заголовок не передан.
+
+Timeline требует `project.read`. Без `report.read` он выдаёт только вехи
+создания/правки/закрытия/повторного открытия инцидента, запуска/окончания
+расследования и добавления Review: фиксированный заголовок, пустые
+`description` и `service_ids`, `source={"source_type":"manual"}`,
+`causality="observed"`. Исходные тексты и диагностические ссылки не
+загружаются в эту проекцию, даже у AI-записи с техническим типом.
+Фильтр применяется до пагинации, права перепроверяются на каждой странице.
+С `report.read` доступен полный timeline. Список Review, события
+расследования/replay, гипотезы, Evidence и RCA требуют `report.read`;
+`review.write` не заменяет это право.
 
 ## Внутренние маршруты
 
@@ -45,14 +64,31 @@
 Внутренние маршруты требуют служебный bearer-токен. Они доступны только
 через кластерный Service; Ingress их не публикует.
 
+Callback результата принимает полные RCA, Hypothesis, Evidence,
+TimelineEntry и SourceLink по командному контракту. Проверяются UUID,
+timezone дат, enum, родительские ID, уникальность ID в коллекциях и все
+межартефактные ссылки внутри bundle. `completed` и `inconclusive` требуют
+RCA с совпадающим outcome; для `completed` нужны непустая root_cause и
+ссылки на Evidence. Ошибочные terminal-статусы допускают частичные
+артефакты с `report=null`. Неверное тело — `422`, без записи итога,
+артефактов или outbox. Та же валидация используется для AI result readback.
+Заголовки артефактов ограничены 300 символами, тип timeline — 64,
+гипотез не больше трёх. Event callback принимает только контрактный enum
+`type` и целочисленный `sequence >= 1`; `data` остаётся JSON-object.
+
 ## Служебные маршруты
 
-`GET /health` — ответ процесса. `GET /ready` — PostgreSQL и Dragonfly.
+`GET /health` — ответ процесса. `GET /ready` — PostgreSQL, Dragonfly,
+завершённый startup и отсутствие неожиданного завершения relay/dispatch.
+До startup, после начала shutdown или при остановившемся worker — `503`.
 Встроенные FastAPI `/docs` и `/openapi.json` доступны при прямом обращении
 к Service, но не маршрутизируются Ingress.
 
-`/overview` проверяет `project.read`, принимает bearer или cookie
-`access_token` и возвращает `503`, если топология projects недоступна.
-AI context для инцидента со связанными сервисами возвращает `503`, пока
-не подключён источник каталога и выкаток. Для инцидента без связей
-списки сервисов и выкаток пусты.
+`/overview` проверяет `project.read` и возвращает `503`, если топология
+projects недоступна. Пропущенный `project_id` даёт `422` с полем
+`query.project_id` в `error.details.errors[]`. Каждый элемент этого
+массива содержит `field` и `message`.
+Для контекста AI `incidents` читает каталог и выкатки из внутреннего
+`projects` API со служебным scope `projects.config.read`; при недоступности
+этого источника отвечает `503`. Для инцидента без связей списки сервисов
+и выкаток пусты.

@@ -1,3 +1,7 @@
+from datetime import datetime
+from functools import partial
+from uuid import UUID
+
 import aio_pika
 from aiip_kit.errors import TransientError
 from aiip_kit.messaging.consumer import (
@@ -8,14 +12,32 @@ from aiip_kit.messaging.consumer import (
     QueueSpec,
     retry_queue,
 )
+from aiip_kit.messaging.message import MessageV1
 from aiip_kit.messaging.topology import commands_exchange
 from aio_pika.abc import AbstractChannel, AbstractQueue
 from sqlalchemy.exc import SQLAlchemyError
 
-from src.worker.alerts.service import AlertWorker
+from src.worker.alerts.rules import parse_alert
+from src.worker.alerts.service import AlertCommand, AlertWorker
 
 ALERTS_QUEUE = "incidents.alerts"
 ALERT_MAX_AGE_MS = 15 * 60 * 1000
+
+
+async def handle_alert_command(worker: AlertWorker, message: MessageV1, attempt: int) -> None:
+    if message.type != "alert.received" or message.project_id is None:
+        raise ValueError("Неизвестная команда")
+    data = message.data
+    await worker.handle(
+        AlertCommand(
+            project_id=message.project_id,
+            alert=parse_alert(message.project_id, data),
+            receipt_id=UUID(data["receipt_id"]),
+            token_id=UUID(data["token_id"]),
+            received_at=datetime.fromisoformat(data["received_at"]),
+        ),
+        message,
+    )
 
 
 async def start_alert_consumer(channel: AbstractChannel, worker: AlertWorker) -> AbstractQueue:
@@ -27,7 +49,7 @@ async def start_alert_consumer(channel: AbstractChannel, worker: AlertWorker) ->
         prefetch=8,
         transient=(TransientError, SQLAlchemyError),
     )
-    consumer = Consumer(channel, spec, worker.handle)
+    consumer = Consumer(channel, spec, partial(handle_alert_command, worker))
     await channel.set_qos(prefetch_count=spec.prefetch)
     await channel.declare_queue(
         f"{ALERTS_QUEUE}.dead",

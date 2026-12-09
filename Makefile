@@ -1,15 +1,23 @@
-.PHONY: help check lint-fix test test-integration test-all migrate upgrade run build secret migrate-job deploy up
+.PHONY: help config check lint-fix test test-integration test-all migrate upgrade run build secret migrate-job deploy up
 
-IMAGE ?= aiip-incidents:dev
+SHELL := /bin/bash
+
+CLUSTER ?= aiip
 CONTEXT ?= k3d-aiip
 NAMESPACE ?= apps
-K8S_ENV_FILE ?=
 KUBECTL := kubectl --context $(CONTEXT) -n $(NAMESPACE)
+TAG_FILE := .image-tag
+ON_HOST := DATABASE__POSTGRES_HOST=localhost CACHE__HOST=localhost \
+           AUTH__URL=http://localhost:8001 PROJECTS__URL=http://localhost:8003 \
+           AI_BACKEND__URL=http://localhost:8000 \
+           RABBITMQ__URL=$$(sed -n 's|^url = "\(amqp://[^@]*@\)[^:/]*\(.*\)"|\1localhost\2|p' config.toml)
+NEED_FORWARD = @nc -z localhost 5432 2>/dev/null || { echo "инфра закрыта: запусти make -C ../infra forward в соседнем терминале"; exit 1; }
 
 help:
+	@echo "config                    config.toml из примера и выдачи инфры (первый запуск)"
 	@echo "run, check, lint-fix, test, test-integration, test-all, migrate MSG=..., upgrade"
 	@echo "build, secret, migrate-job, deploy, up (k3d-aiip, namespace apps)"
-	@echo "Copy .env.example to .env for local use; set K8S_ENV_FILE for cluster credentials."
+	@echo "Секреты — в config.toml (в гит не попадает); для хоста run/migrate переопределяют адреса"
 
 check:
 	uv run ruff format --check src tests
@@ -29,32 +37,64 @@ test-integration:
 test-all:
 	uv run pytest tests
 
+config:
+	@test -f config.toml && { echo "config.toml уже есть"; exit 1; } || true
+	@set -euo pipefail; \
+	TEMP=$$(mktemp .config.toml.XXXXXX); \
+	trap 'rm -f "$$TEMP"' EXIT; \
+	{ sed -n '/^\[service\]/,/^\[database\]/p' config.toml.example | sed '$$d'; \
+	   $(MAKE) -s -C ../infra service name=incidents; } > "$$TEMP"; \
+	chmod 600 "$$TEMP"; \
+	ln "$$TEMP" config.toml
+	@echo "config.toml создан; впиши auth.client_secret из make client name=incidents в auth"
+
 migrate:
-	@test -n "$(MSG)" || { echo "Use make migrate MSG=description"; exit 1; }
-	@if test -f .env; then uv run --env-file .env alembic revision --autogenerate -m "$(MSG)"; else test -n "$$DATABASE_URL" || { echo "Set DATABASE_URL or copy .env.example to .env"; exit 1; }; uv run alembic revision --autogenerate -m "$(MSG)"; fi
+	$(NEED_FORWARD)
+	@test -f config.toml || { echo "нужен config.toml: make config"; exit 1; }
+	$(ON_HOST) uv run alembic revision --autogenerate -m "$(MSG)"
 
 upgrade:
-	@if test -f .env; then uv run --env-file .env alembic upgrade head; else test -n "$$DATABASE_URL" || { echo "Set DATABASE_URL or copy .env.example to .env"; exit 1; }; uv run alembic upgrade head; fi
+	$(NEED_FORWARD)
+	@test -f config.toml || { echo "нужен config.toml: make config"; exit 1; }
+	$(ON_HOST) uv run alembic upgrade head
 
 run:
-	@test -f .env || { echo "Copy .env.example to .env and set credentials"; exit 1; }
-	uv run --env-file .env python -m src
+	$(NEED_FORWARD)
+	@test -f config.toml || { echo "нужен config.toml: make config"; exit 1; }
+	$(ON_HOST) uv run python -m src
 
 build:
-	docker build -t $(IMAGE) .
-	k3d image import $(IMAGE) -c aiip
+	@set -euo pipefail; \
+	TAG=aiip-incidents:$$(date -u +%Y%m%d%H%M%S); \
+	docker build -t $$TAG .; \
+	k3d image import $$TAG -c $(CLUSTER); \
+	echo $$TAG > $(TAG_FILE); \
+	echo "собран $$TAG"
 
 secret:
-	@test -n "$(K8S_ENV_FILE)" && test -f "$(K8S_ENV_FILE)" || { echo "Set K8S_ENV_FILE to a populated cluster env file"; exit 1; }
-	$(KUBECTL) create secret generic incidents --from-env-file="$(K8S_ENV_FILE)" --dry-run=client -o yaml | $(KUBECTL) apply -f -
+	@test -f config.toml || { echo "нужен config.toml: make config"; exit 1; }
+	@set -euo pipefail; \
+	$(KUBECTL) create secret generic incidents --from-file=config.toml \
+		--dry-run=client -o yaml | $(KUBECTL) apply -f - >/dev/null
 
 migrate-job:
-	$(KUBECTL) delete job incidents-migrate --ignore-not-found
-	sed 's|aiip-incidents:dev|$(IMAGE)|' k8s/migrate.yaml | $(KUBECTL) apply -f -
-	$(KUBECTL) wait --for=condition=complete job/incidents-migrate --timeout=180s
+	@test -f $(TAG_FILE) || { echo "нет $(TAG_FILE): сначала make build"; exit 1; }
+	@grep -q "aiip-incidents:dev" k8s/migrate.yaml || { echo "в k8s/migrate.yaml нет aiip-incidents:dev — замена образа не сработает"; exit 1; }
+	@set -euo pipefail; \
+	IMAGE=$$(cat $(TAG_FILE)); \
+	$(KUBECTL) delete job incidents-migrate --ignore-not-found; \
+	sed "s|aiip-incidents:dev|$$IMAGE|" k8s/migrate.yaml | $(KUBECTL) apply -f -; \
+	$(KUBECTL) wait --for=condition=complete job/incidents-migrate --timeout=180s || { $(KUBECTL) logs job/incidents-migrate; exit 1; }
 
 deploy:
-	kubectl kustomize k8s | sed 's|aiip-incidents:dev|$(IMAGE)|' | $(KUBECTL) apply -f -
-	$(KUBECTL) rollout status deployment/incidents --timeout=180s
+	@test -f $(TAG_FILE) || { echo "нет $(TAG_FILE): сначала make build"; exit 1; }
+	@grep -q "aiip-incidents:dev" k8s/incidents.yaml || { echo "в k8s/incidents.yaml нет aiip-incidents:dev — замена образа не сработает"; exit 1; }
+	@set -euo pipefail; \
+	IMAGE=$$(cat $(TAG_FILE)); \
+	kubectl kustomize k8s | sed "s|aiip-incidents:dev|$$IMAGE|" | $(KUBECTL) apply -f -; \
+	$(KUBECTL) rollout status deployment/incidents --timeout=180s || { $(KUBECTL) rollout undo deployment/incidents; exit 1; }
 
-up: build secret migrate-job deploy
+up: build
+	$(MAKE) secret
+	$(MAKE) migrate-job
+	$(MAKE) deploy

@@ -1,96 +1,82 @@
-from aiip_kit.errors import (
-    DependencyUnavailableError,
-    NotAuthenticatedError,
-    PermissionDeniedError,
-    ProjectNotFoundError,
-)
-from aiip_kit.service_auth.verifier import ServiceTokenVerifier
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
 
-from src.api.ai_callbacks.router import build_router as build_ai_router
-from src.api.ai_callbacks.service import CallbackConflict, CallbackService
-from src.api.incidents.router import Authenticate, build_router
-from src.api.incidents.rules import IncidentConflict
-from src.api.incidents.service import IncidentNotFound, IncidentService, StaleIncident
-from src.api.investigations.router import build_router as build_investigation_router
-from src.api.investigations.rules import InvestigationConflict
-from src.api.investigations.service import (
-    IdempotencyConflict,
-    InvestigationNotFound,
-    InvestigationService,
-)
-from src.api.receipts.router import build_router as build_receipts_router
-from src.api.receipts.service import ReceiptNotFound, ReceiptService
-from src.api.reports.router import build_internal_router, build_public_router
-from src.api.reports.service import ReportNotFound, ReportService
+import aio_pika
+import uvicorn
+from aiip_kit.outbox.relay import OutboxRelay
+from dishka import AsyncContainer, make_async_container
+from dishka.integrations.fastapi import setup_dishka
+from fastapi import FastAPI
+
+from src.api import internal_router, router
+from src.api.errors import register_error_handlers
+from src.api.health import router as health_router
+from src.api.middleware import OriginMiddleware, RequestIdMiddleware
+from src.core.config import cfg
+from src.core.di import IncidentsProvider, Resources
+from src.core.lifecycle.workers import BackgroundWorkers
+from src.worker.alerts.consumer import start_alert_consumer
+from src.worker.alerts.service import AlertWorker
+from src.worker.cleanup import CleanupWorker
+from src.worker.config import ConfigWorker
+from src.worker.dispatch import DispatchWorker
+from src.worker.project_events import start_project_consumer
+
+container = make_async_container(IncidentsProvider())
 
 
-def create_app(
-    service: IncidentService,
-    authenticate: Authenticate,
-    investigations: InvestigationService | None = None,
-    receipts: ReceiptService | None = None,
-    callbacks: CallbackService | None = None,
-    service_verifier: ServiceTokenVerifier | None = None,
-    reports: ReportService | None = None,
-    *,
-    report_verifier: ServiceTokenVerifier | None = None,
-) -> FastAPI:
-    app = FastAPI(title="AIIP incidents")
-    app.include_router(build_router(service, authenticate))
-    if investigations is not None:
-        app.include_router(build_investigation_router(investigations, authenticate))
-    if receipts is not None:
-        app.include_router(build_receipts_router(receipts))
-    if callbacks is not None and service_verifier is not None:
-        app.include_router(build_ai_router(callbacks, service_verifier))
-    if reports is not None:
-        app.include_router(build_public_router(reports, authenticate))
-        if report_verifier is not None:
-            app.include_router(build_internal_router(reports, report_verifier))
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    container: AsyncContainer = app.state.dishka_container
+    stop = asyncio.Event()
+    workers = BackgroundWorkers(stop)
+    async with AsyncExitStack() as cleanup:
+        cleanup.push_async_callback(container.close)
+        await container.get(Resources)
+        cfg.check_required()
 
-    @app.exception_handler(IncidentNotFound)
-    @app.exception_handler(InvestigationNotFound)
-    @app.exception_handler(ReceiptNotFound)
-    @app.exception_handler(ReportNotFound)
-    @app.exception_handler(ProjectNotFoundError)
-    async def not_found(request: Request, exc: Exception) -> JSONResponse:
-        return JSONResponse({"error": {"code": "not_found"}}, status_code=404)
-
-    @app.exception_handler(IncidentConflict)
-    @app.exception_handler(InvestigationConflict)
-    @app.exception_handler(IdempotencyConflict)
-    @app.exception_handler(CallbackConflict)
-    async def conflict(request: Request, exc: IncidentConflict) -> JSONResponse:
-        return JSONResponse(
-            {"error": {"code": "incident.conflict", "message": str(exc)}}, status_code=409
+        connection = await aio_pika.connect_robust(cfg.rabbitmq.url)
+        cleanup.push_async_callback(connection.close)
+        channel = await connection.channel(publisher_confirms=True)
+        await start_alert_consumer(channel, await container.get(AlertWorker))
+        await start_project_consumer(
+            channel, await container.get(ConfigWorker), await container.get(CleanupWorker)
         )
 
-    @app.exception_handler(StaleIncident)
-    async def stale(request: Request, exc: StaleIncident) -> JSONResponse:
-        return JSONResponse({"error": {"code": "incident.stale"}}, status_code=412)
+        cleanup.push_async_callback(workers.close)
+        app.state.workers = workers
+        relay = await container.get(OutboxRelay)
+        dispatch = await container.get(DispatchWorker)
+        workers.start("outbox", relay.run(stop))
+        workers.start("dispatch", dispatch.run(stop))
+        app.state.workers_started = True
+        try:
+            yield
+        finally:
+            app.state.workers_started = False
 
-    @app.exception_handler(ValueError)
-    async def invalid(request: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse(
-            {"error": {"code": "invalid_request", "message": str(exc)}}, status_code=422
-        )
 
-    @app.exception_handler(NotAuthenticatedError)
-    async def unauthenticated(request: Request, exc: NotAuthenticatedError) -> JSONResponse:
-        return JSONResponse({"error": {"code": "unauthenticated"}}, status_code=401)
+app = FastAPI(title="AIIP incidents", lifespan=lifespan)
+app.state.workers_started = False
+setup_dishka(container, app)
+app.add_middleware(OriginMiddleware, allowed_origins=cfg.service.allowed_origins)
+app.add_middleware(RequestIdMiddleware)
+app.include_router(router)
+app.include_router(internal_router)
+app.include_router(health_router)
+register_error_handlers(app)
 
-    @app.exception_handler(PermissionDeniedError)
-    async def forbidden(request: Request, exc: PermissionDeniedError) -> JSONResponse:
-        return JSONResponse({"error": {"code": "permission_denied"}}, status_code=403)
 
-    @app.exception_handler(DependencyUnavailableError)
-    async def unavailable(request: Request, exc: DependencyUnavailableError) -> JSONResponse:
-        return JSONResponse({"error": {"code": "dependency_unavailable"}}, status_code=503)
+def main() -> None:
+    uvicorn.run(
+        "src.main:app",
+        lifespan="on",
+        host=cfg.service.bind_host,
+        port=cfg.service.port,
+        workers=1,
+    )
 
-    @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
 
-    return app
+if __name__ == "__main__":
+    main()

@@ -4,7 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-Severity = Literal["critical", "high", "medium", "low"]
+from src.api.incident_view import IncidentView as IncidentView
+from src.api.incident_view import Severity
 
 
 class IncidentCreate(BaseModel):
@@ -28,25 +29,6 @@ class IncidentPatch(BaseModel):
 class IncidentStatusChange(BaseModel):
     status: Literal["open", "resolved"]
     comment: str | None = None
-
-
-class IncidentView(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: UUID
-    title: str
-    description: str | None
-    project_id: UUID
-    environment_id: UUID
-    service_ids: list[UUID]
-    severity: Severity
-    status: str
-    source: str
-    detected_at: datetime
-    created_at: datetime
-    updated_at: datetime
-    resolved_at: datetime | None
-    version: int
 
 
 class IncidentPage(BaseModel):

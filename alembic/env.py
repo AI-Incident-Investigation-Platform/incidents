@@ -1,5 +1,4 @@
 import asyncio
-import os
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -7,6 +6,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
+from src.core.config import cfg
 from src.core.db.models import Base
 
 config = context.config
@@ -14,9 +14,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 config.set_main_option(
-    "sqlalchemy.url",
-    os.environ.get("DATABASE_URL", "postgresql+asyncpg://incidents:incidents@localhost:5433/incidents")
-    .replace("%", "%%"),
+    "sqlalchemy.url", cfg.database.async_database_url.replace("%", "%%")
 )
 target_metadata = Base.metadata
 

@@ -23,14 +23,6 @@ spec:
         - name: incidents
           image: aiip-incidents:dev
           imagePullPolicy: IfNotPresent
-          envFrom:
-            - secretRef: {name: incidents}
-          env:
-            - {name: AUTH_URL, value: "http://auth.apps:8001"}
-            - {name: PROJECTS_URL, value: "http://projects.apps:8003"}
-            - {name: AI_BACKEND_URL, value: "http://ai-backend.apps:8000"}
-            - {name: PORT, value: "8006"}
-            - {name: BIND_HOST, value: "0.0.0.0"}
           ports:
             - {name: http, containerPort: 8006}
           startupProbe:
@@ -50,6 +42,14 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
+          volumeMounts:
+            - name: secret
+              mountPath: /app/config.toml
+              subPath: config.toml
+      volumes:
+        - name: secret
+          secret:
+            secretName: incidents
 ---
 apiVersion: v1
 kind: Service

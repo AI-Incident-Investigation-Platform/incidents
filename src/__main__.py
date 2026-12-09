@@ -1,3 +1,3 @@
-from src.runtime import main
+from src.main import main
 
 main()
