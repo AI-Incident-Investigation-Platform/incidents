@@ -52,16 +52,20 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                service = IncidentService(
-                    sessions,
-                    access,
-                    topology=ProjectsTopology(projects_http, "http://projects"),
-                    catalog=CatalogTransport(
-                        [environment_id], [(service_id, environment_id)]
-                    ).client(),
-                )
                 app = app_with_dependencies(
-                    monkeypatch, {IncidentService: service, BrowserAuth: BrowserAuth(authenticate)}
+                    monkeypatch,
+                    {BrowserAuth: BrowserAuth(authenticate)},
+                    sessions=sessions,
+                    request_services={
+                        IncidentService: lambda uow: IncidentService(
+                            uow,
+                            access,
+                            topology=ProjectsTopology(projects_http, "http://projects"),
+                            catalog=CatalogTransport(
+                                [environment_id], [(service_id, environment_id)]
+                            ).client(),
+                        ),
+                    },
                 )
                 transport = httpx.ASGITransport(app=app)
                 async with httpx.AsyncClient(

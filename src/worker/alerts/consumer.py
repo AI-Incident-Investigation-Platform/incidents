@@ -1,5 +1,4 @@
 from datetime import datetime
-from functools import partial
 from uuid import UUID
 
 import aio_pika
@@ -15,6 +14,7 @@ from aiip_kit.messaging.consumer import (
 from aiip_kit.messaging.message import MessageV1
 from aiip_kit.messaging.topology import commands_exchange
 from aio_pika.abc import AbstractChannel, AbstractQueue
+from dishka import AsyncContainer
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.worker.alerts.rules import parse_alert
@@ -40,7 +40,14 @@ async def handle_alert_command(worker: AlertWorker, message: MessageV1, attempt:
     )
 
 
-async def start_alert_consumer(channel: AbstractChannel, worker: AlertWorker) -> AbstractQueue:
+async def start_alert_consumer(
+    channel: AbstractChannel, container: AsyncContainer
+) -> AbstractQueue:
+    async def handle(message: MessageV1, attempt: int) -> None:
+        async with container() as scope:
+            worker = await scope.get(AlertWorker)
+            await handle_alert_command(worker, message, attempt)
+
     spec = QueueSpec(
         name=ALERTS_QUEUE,
         bindings=[Binding(commands_exchange("incidents"), "direct", "alert.received")],
@@ -49,7 +56,7 @@ async def start_alert_consumer(channel: AbstractChannel, worker: AlertWorker) ->
         prefetch=8,
         transient=(TransientError, SQLAlchemyError),
     )
-    consumer = Consumer(channel, spec, partial(handle_alert_command, worker))
+    consumer = Consumer(channel, spec, handle)
     await channel.set_qos(prefetch_count=spec.prefetch)
     await channel.declare_queue(
         f"{ALERTS_QUEUE}.dead",

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from src.api.incidents.dto import CreateIncidentDTO
 from src.core.db.models import Incident, outbox
+from src.core.db.uow import UnitOfWork
 from tests.support.catalog import CatalogTransport
 from tests.support.projects import incident_service
 
@@ -75,17 +76,19 @@ async def test_create_rejects_catalog_mismatch_without_side_effects(
 
     transport = CatalogTransport(environments, services, status=transport_status)
     principal, access = principal_for(project_id, uuid7())
-    service = incident_service(sessions, access, catalog=transport.client())
-    if kind == "projects_down":
-        with pytest.raises(DependencyUnavailableError):
-            await service.create(
-                principal, body_for(project_id, environment_id, service_ids), "Bearer test"
-            )
-    else:
-        with pytest.raises(ValueError):
-            await service.create(
-                principal, body_for(project_id, environment_id, service_ids), "Bearer test"
-            )
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=transport.client())
+        if kind == "projects_down":
+            with pytest.raises(DependencyUnavailableError):
+                await service.create(
+                    principal, body_for(project_id, environment_id, service_ids), "Bearer test"
+                )
+        else:
+            with pytest.raises(ValueError):
+                await service.create(
+                    principal, body_for(project_id, environment_id, service_ids), "Bearer test"
+                )
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(Incident)) == 0
         assert await session.scalar(select(func.count()).select_from(outbox)) == 0
@@ -102,10 +105,12 @@ async def test_create_accepts_owned_environment_and_services(
         [(service_id, environment_id), (other_environment_service, uuid7())],
     )
     principal, access = principal_for(project_id, uuid7())
-    service = incident_service(sessions, access, catalog=transport.client())
-    view = await service.create(
-        principal,
-        body_for(project_id, environment_id, [service_id]),
-        "Bearer test-session",
-    )
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=transport.client())
+        view = await service.create(
+            principal,
+            body_for(project_id, environment_id, [service_id]),
+            "Bearer test-session",
+        )
     assert view.service_ids == [service_id]

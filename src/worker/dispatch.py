@@ -6,8 +6,8 @@ from uuid import uuid7
 from aiip_kit.errors import ProjectNotFoundError
 from aiip_kit.messaging.message import Actor, MessageV1
 from aiip_kit.messaging.topology import Destination, live_project
+from dishka import AsyncContainer
 from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.ai.callbacks import CallbackService
 from src.core.ai.client import AiBusy, AiClient, AiUncertain
@@ -22,32 +22,30 @@ log = logging.getLogger(__name__)
 
 
 class DispatchWorker:
-    def __init__(
-        self, sessions: async_sessionmaker[AsyncSession], ai: AiClient, callbacks: CallbackService
-    ) -> None:
-        self._sessions = sessions
+    def __init__(self, uow: UnitOfWork, ai: AiClient, callbacks: CallbackService) -> None:
+        self.uow = uow
         self._ai = ai
         self._callbacks = callbacks
 
     async def run_once(self) -> bool:
-        async with self._sessions.begin() as session:
-            uow = UnitOfWork(session)
-            timed_out = await uow.dispatch.claim_timeout()
-            if timed_out is not None:
-                await self._emit_terminal(uow, *timed_out)
-                return True
-        async with self._sessions.begin() as session:
-            result = await UnitOfWork(session).dispatch.claim_result()
+        timed_out = await self.uow.dispatch.claim_timeout()
+        if timed_out is not None:
+            await self._emit_terminal(*timed_out)
+            await self.uow.commit()
+            return True
+        await self.uow.commit()
+        result = await self.uow.dispatch.claim_result()
+        await self.uow.commit()
         if result is not None:
             await self._check_result(result)
             return True
-        async with self._sessions.begin() as session:
-            claim = await UnitOfWork(session).dispatch.claim_start()
+        claim = await self.uow.dispatch.claim_start()
+        await self.uow.commit()
         if claim is not None:
             await self._start(claim)
             return True
-        async with self._sessions.begin() as session:
-            cancel = await UnitOfWork(session).dispatch.claim_cancel()
+        cancel = await self.uow.dispatch.claim_cancel()
+        await self.uow.commit()
         if cancel is None:
             return False
         delivered = False
@@ -63,11 +61,10 @@ class DispatchWorker:
                 "AI cancel response uncertain",
                 extra={"investigation_id": str(cancel.investigation_id)},
             )
-        async with self._sessions.begin() as session:
-            uow = UnitOfWork(session)
-            closed = await uow.dispatch.apply_cancel(cancel, delivered, not_found=not_found)
-            if closed is not None:
-                await self._emit_terminal(uow, *closed)
+        closed = await self.uow.dispatch.apply_cancel(cancel, delivered, not_found=not_found)
+        if closed is not None:
+            await self._emit_terminal(*closed)
+        await self.uow.commit()
         return True
 
     async def _check_result(self, claim: ResultClaim) -> None:
@@ -81,20 +78,21 @@ class DispatchWorker:
                     raise CallbackConflict("Результат не относится к запрошенному расследованию")
                 await self._callbacks.result(body)
         except AiUncertain, ValidationError, CallbackConflict:
+            await self.uow.rollback()
             log.warning(
                 "AI result readback unavailable",
                 extra={"investigation_id": str(claim.investigation_id)},
             )
         except IncidentNotFound, InvestigationNotFound, ProjectNotFoundError:
             # Проект мог удалиться, пока выполнялся HTTP-запрос.
+            await self.uow.rollback()
             return
-        async with self._sessions.begin() as session:
-            uow = UnitOfWork(session)
-            timed_out = await uow.dispatch.finish_result_check(claim)
-            if timed_out is not None:
-                await self._emit_terminal(uow, *timed_out)
+        timed_out = await self.uow.dispatch.finish_result_check(claim)
+        if timed_out is not None:
+            await self._emit_terminal(*timed_out)
+        await self.uow.commit()
 
-    async def _emit_terminal(self, uow: UnitOfWork, run: Investigation, incident: Incident) -> None:
+    async def _emit_terminal(self, run: Investigation, incident: Incident) -> None:
         finished = MessageV1.event(
             "investigation.finished",
             "incidents",
@@ -110,12 +108,12 @@ class DispatchWorker:
             aggregate_id=run.id,
             actor=Actor(kind="service", id="incidents"),
         )
-        await uow.enqueue(finished, Destination.event("incidents", "investigation.finished"))
+        await self.uow.enqueue(finished, Destination.event("incidents", "investigation.finished"))
         changed = MessageV1.event(
             "incident.updated",
             "incidents",
             {
-                "incident": await incident_payload(uow.incidents, incident),
+                "incident": await incident_payload(self.uow.incidents, incident),
                 "changed": ["status"],
             },
             project_id=run.project_id,
@@ -126,8 +124,8 @@ class DispatchWorker:
             actor=Actor(kind="service", id="incidents"),
             causation_id=finished.message_id,
         )
-        await uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
-        await uow.enqueue(
+        await self.uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
+        await self.uow.enqueue(
             changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
             Destination.live("incidents", live_project(run.project_id)),
         )
@@ -146,18 +144,21 @@ class DispatchWorker:
             retry_after = exc.retry_after
         except AiUncertain:
             state = "unknown"
-        async with self._sessions.begin() as session:
-            await UnitOfWork(session).dispatch.apply_start(
-                claim, state=state, status=status, retry_after=retry_after
-            )
+        await self.uow.dispatch.apply_start(
+            claim, state=state, status=status, retry_after=retry_after
+        )
+        await self.uow.commit()
 
-    async def run(self, stop: asyncio.Event) -> None:
-        while not stop.is_set():
-            try:
-                worked = await self.run_once()
-            except Exception:
-                log.exception("Dispatch worker failed")
-                worked = False
-            if not worked:
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=1.0)
+
+async def run_dispatch(container: AsyncContainer, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            async with container() as scope:
+                worker = await scope.get(DispatchWorker)
+                worked = await worker.run_once()
+        except Exception:
+            log.exception("Dispatch worker failed")
+            worked = False
+        if not worked:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=1.0)

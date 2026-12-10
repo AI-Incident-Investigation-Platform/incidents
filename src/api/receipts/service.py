@@ -6,7 +6,6 @@ from aiip_kit.access.checker import AccessChecker
 from aiip_kit.access.model import Principal
 from aiip_kit.api_tokens.reader import ApiTokenInfo, ApiTokenReader
 from aiip_kit.errors import NotAuthenticatedError, PermissionDeniedError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.db.dto.ingest_receipt import IngestReceiptDTO
 from src.core.db.uow import UnitOfWork
@@ -19,13 +18,13 @@ Authenticate = Callable[[str | None], Awaitable[Principal]]
 class ReceiptService:
     def __init__(
         self,
-        sessions: async_sessionmaker[AsyncSession],
+        uow: UnitOfWork,
         access: AccessChecker,
         tokens: ApiTokenReader,
         authenticate: Authenticate,
         deployments: ProjectReceipts,
     ) -> None:
-        self._sessions = sessions
+        self.uow = uow
         self._access = access
         self._tokens = tokens
         self._authenticate = authenticate
@@ -48,8 +47,8 @@ class ReceiptService:
                 raise PermissionDeniedError("ingest.receipt.read")
         else:
             principal = await self._authenticate(access_token)
-        async with self._sessions() as session:
-            receipt = await UnitOfWork(session).receipts.view(receipt_id)
+        receipt = await self.uow.receipts.view(receipt_id)
+        await self.uow.rollback()
         if receipt is None:
             return await self._deployment_receipt(receipt_id, token, principal)
         project_id = receipt.project_id

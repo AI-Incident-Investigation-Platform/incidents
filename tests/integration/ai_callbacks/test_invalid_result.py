@@ -22,6 +22,7 @@ from src.core.db.models import (
     TimelineEntry,
     outbox,
 )
+from src.core.db.uow import UnitOfWork
 from src.worker.dispatch import DispatchWorker
 from tests.support.ai import malformed_result, result_payload
 from tests.support.app import app_with_dependencies
@@ -92,14 +93,14 @@ async def test_invalid_result_does_not_persist_terminal_or_artifacts(
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
         incident_id, run_id = await seed_result_target(sessions, payload)
-        callbacks = callback_service(sessions)
         if transport == "http":
             app = app_with_dependencies(
                 monkeypatch,
                 {
-                    CallbackService: callbacks,
                     CallbackAuth: CallbackAuth(FakeServiceTokenVerifier("main-ai-sink")),
                 },
+                sessions=sessions,
+                request_services={CallbackService: callback_service},
             )
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
@@ -118,7 +119,9 @@ async def test_invalid_result_does_not_persist_terminal_or_artifacts(
         else:
             ai = FakeAiClient()
             ai.results[run_id] = payload
-            assert await DispatchWorker(sessions, ai, callbacks).run_once()
+            async with sessions() as session:
+                uow = UnitOfWork(session)
+                assert await DispatchWorker(uow, ai, callback_service(uow)).run_once()
         async with sessions() as session:
             run = await session.get(Investigation, run_id)
             incident = await session.get(Incident, incident_id)
@@ -157,8 +160,11 @@ async def test_complete_result_graph_is_persisted_atomically(
         app = app_with_dependencies(
             monkeypatch,
             {
-                CallbackService: callback_service(sessions),
                 CallbackAuth: CallbackAuth(FakeServiceTokenVerifier("main-ai-sink")),
+            },
+            sessions=sessions,
+            request_services={
+                CallbackService: lambda uow: callback_service(uow),
             },
         )
         async with httpx.AsyncClient(

@@ -1,5 +1,4 @@
 from aiip_kit.messaging.message import MessageV1
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.core.db.models import ProjectConfig
 from src.core.db.uow import UnitOfWork
@@ -7,8 +6,8 @@ from src.core.projects.config import ConfigSource
 
 
 class ConfigWorker:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], source: ConfigSource) -> None:
-        self._sessions = sessions
+    def __init__(self, uow: UnitOfWork, source: ConfigSource) -> None:
+        self.uow = uow
         self._source = source
 
     async def handle(self, message: MessageV1, attempt: int) -> None:
@@ -18,16 +17,17 @@ class ConfigWorker:
         if version < 1:
             raise ValueError("В сообщении нет версии конфигурации")
         snapshot = await self._source.fetch(message.project_id, version)
-        async with self._sessions.begin() as session:
-            uow = UnitOfWork(session)
-            if not await uow.accept_message("config.changed", message):
-                return
-            if not await uow.tombstones.active_locked(message.project_id):
-                return
-            row = await uow.configs.get(message.project_id, version)
-            if row is None:
-                uow.configs.add(
-                    ProjectConfig(project_id=message.project_id, version=version, snapshot=snapshot)
-                )
-            elif row.snapshot != snapshot:
-                raise ValueError("Версия конфигурации изменена задним числом")
+        if not await self.uow.accept_message("config.changed", message):
+            await self.uow.commit()
+            return
+        if not await self.uow.tombstones.active_locked(message.project_id):
+            await self.uow.commit()
+            return
+        row = await self.uow.configs.get(message.project_id, version)
+        if row is None:
+            self.uow.configs.add(
+                ProjectConfig(project_id=message.project_id, version=version, snapshot=snapshot)
+            )
+        elif row.snapshot != snapshot:
+            raise ValueError("Версия конфигурации изменена задним числом")
+        await self.uow.commit()

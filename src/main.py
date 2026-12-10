@@ -17,10 +17,7 @@ from src.core.config import cfg
 from src.core.di import IncidentsProvider, Resources
 from src.core.lifecycle.workers import BackgroundWorkers
 from src.worker.alerts.consumer import start_alert_consumer
-from src.worker.alerts.service import AlertWorker
-from src.worker.cleanup import CleanupWorker
-from src.worker.config import ConfigWorker
-from src.worker.dispatch import DispatchWorker
+from src.worker.dispatch import run_dispatch
 from src.worker.project_events import start_project_consumer
 
 container = make_async_container(IncidentsProvider())
@@ -39,17 +36,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         connection = await aio_pika.connect_robust(cfg.rabbitmq.url)
         cleanup.push_async_callback(connection.close)
         channel = await connection.channel(publisher_confirms=True)
-        await start_alert_consumer(channel, await container.get(AlertWorker))
-        await start_project_consumer(
-            channel, await container.get(ConfigWorker), await container.get(CleanupWorker)
-        )
+        await start_alert_consumer(channel, container)
+        await start_project_consumer(channel, container)
 
         cleanup.push_async_callback(workers.close)
         app.state.workers = workers
         relay = await container.get(OutboxRelay)
-        dispatch = await container.get(DispatchWorker)
         workers.start("outbox", relay.run(stop))
-        workers.start("dispatch", dispatch.run(stop))
+        workers.start("dispatch", run_dispatch(container, stop))
         app.state.workers_started = True
         try:
             yield

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.api.receipts.service import ReceiptService
 from src.core.db.models import IngestReceipt
+from src.core.db.uow import UnitOfWork
 from src.core.errors import ReceiptNotFound
 from src.core.projects.receipts import DeploymentReceiptStatus
 
@@ -81,17 +82,19 @@ async def test_receipt_key_can_only_read_its_project() -> None:
                             received_at=datetime.now(UTC),
                         )
                     )
-                service = ReceiptService(
-                    sessions,
-                    FakeAccessChecker(),
-                    FakeApiTokenReader({"ok": token, "other": other_token}),
-                    authenticate,
-                    deployments=FakeDeployments({}),
-                )
-                view = await service.get(receipt_id, None, "ok")
-                assert view.status == "accepted"
-                with pytest.raises(ReceiptNotFound):
-                    await service.get(receipt_id, None, "other")
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    service = ReceiptService(
+                        uow,
+                        FakeAccessChecker(),
+                        FakeApiTokenReader({"ok": token, "other": other_token}),
+                        authenticate,
+                        deployments=FakeDeployments({}),
+                    )
+                    view = await service.get(receipt_id, None, "ok")
+                    assert view.status == "accepted"
+                    with pytest.raises(ReceiptNotFound):
+                        await service.get(receipt_id, None, "other")
             finally:
                 await transaction.rollback()
     finally:
@@ -144,21 +147,23 @@ async def test_deployment_receipt_comes_from_projects() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                service = ReceiptService(
-                    sessions,
-                    FakeAccessChecker(),
-                    FakeApiTokenReader({"ok": token}),
-                    authenticate,
-                    deployments=deployments,
-                )
-                view = await service.get(receipt_id, None, "ok")
-                assert (view.kind, view.status, view.received_at) == (
-                    "deployment",
-                    "stored",
-                    received_at,
-                )
-                with pytest.raises(ReceiptNotFound):
-                    await service.get(uuid7(), None, "ok")
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    service = ReceiptService(
+                        uow,
+                        FakeAccessChecker(),
+                        FakeApiTokenReader({"ok": token}),
+                        authenticate,
+                        deployments=deployments,
+                    )
+                    view = await service.get(receipt_id, None, "ok")
+                    assert (view.kind, view.status, view.received_at) == (
+                        "deployment",
+                        "stored",
+                        received_at,
+                    )
+                    with pytest.raises(ReceiptNotFound):
+                        await service.get(uuid7(), None, "ok")
             finally:
                 await transaction.rollback()
     finally:

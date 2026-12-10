@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from src.api.incidents.dto import ChangeIncidentStatusDTO, CreateReviewDTO
 from src.api.incidents.schemas import IncidentStatusChange, IncidentView
 from src.core.db.models import IdempotencyKey, Incident, Investigation, TimelineEntry, outbox
+from src.core.db.uow import UnitOfWork
 from src.core.errors import IdempotencyConflict
 from tests.support.catalog import FakeCatalog
 from tests.support.projects import incident_service
@@ -100,10 +101,12 @@ async def test_repeated_review_with_same_key_returns_same_object(
         assert incident is not None
         project_id = incident.project_id
     principal, access = access_for(project_id)
-    service = incident_service(sessions, access, catalog=FakeCatalog())
-    body = CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок")
-    first = await service.add_review(principal, incident_id, body, "review-key-1")
-    second = await service.add_review(principal, incident_id, body, "review-key-1")
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
+        body = CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок")
+        first = await service.add_review(principal, incident_id, body, "review-key-1")
+        second = await service.add_review(principal, incident_id, body, "review-key-1")
     assert second.id == first.id
     async with sessions() as session:
         assert await session.scalar(select(func.count()).select_from(IdempotencyKey)) == 1
@@ -135,20 +138,22 @@ async def test_same_key_with_other_body_conflicts(
         assert incident is not None
         project_id = incident.project_id
     principal, access = access_for(project_id)
-    service = incident_service(sessions, access, catalog=FakeCatalog())
-    await service.add_review(
-        principal,
-        incident_id,
-        CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок"),
-        "review-key-1",
-    )
-    with pytest.raises(IdempotencyConflict):
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
         await service.add_review(
             principal,
             incident_id,
-            CreateReviewDTO(investigation_id=run_id, decision="rejected", comment="Другое"),
+            CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок"),
             "review-key-1",
         )
+        with pytest.raises(IdempotencyConflict):
+            await service.add_review(
+                principal,
+                incident_id,
+                CreateReviewDTO(investigation_id=run_id, decision="rejected", comment="Другое"),
+                "review-key-1",
+            )
 
 
 @pytest.mark.asyncio
@@ -162,10 +167,12 @@ async def test_review_without_key_appends_distinct_reviews(
         assert incident is not None
         project_id = incident.project_id
     principal, access = access_for(project_id)
-    service = incident_service(sessions, access, catalog=FakeCatalog())
-    body = CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок")
-    first = await service.add_review(principal, incident_id, body)
-    second = await service.add_review(principal, incident_id, body)
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
+        body = CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок")
+        first = await service.add_review(principal, incident_id, body)
+        second = await service.add_review(principal, incident_id, body)
     assert first.id != second.id
 
 
@@ -180,18 +187,20 @@ async def test_repeated_resolve_with_same_key_returns_stored_view(
         assert incident is not None
         project_id = incident.project_id
     principal, access = access_for(project_id)
-    service = incident_service(sessions, access, catalog=FakeCatalog())
-    body = ChangeIncidentStatusDTO(status="resolved", comment="Проверено")
-    first = await service.change_status(principal, incident_id, body, "resolve-key-1")
-    second = await service.change_status(principal, incident_id, body, "resolve-key-1")
-    assert second.status == "resolved" and second.version == first.version
-    with pytest.raises(IdempotencyConflict):
-        await service.change_status(
-            principal,
-            incident_id,
-            ChangeIncidentStatusDTO(status="open", comment="Другое"),
-            "resolve-key-1",
-        )
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
+        body = ChangeIncidentStatusDTO(status="resolved", comment="Проверено")
+        first = await service.change_status(principal, incident_id, body, "resolve-key-1")
+        second = await service.change_status(principal, incident_id, body, "resolve-key-1")
+        assert second.status == "resolved" and second.version == first.version
+        with pytest.raises(IdempotencyConflict):
+            await service.change_status(
+                principal,
+                incident_id,
+                ChangeIncidentStatusDTO(status="open", comment="Другое"),
+                "resolve-key-1",
+            )
     async with sessions() as session:
         entries = (
             await session.scalars(
@@ -246,10 +255,12 @@ async def test_resolve_replays_a_preexisting_http_snapshot(
             )
         )
 
-    service = incident_service(sessions, access, catalog=FakeCatalog())
-    dto = await service.change_status(
-        principal, incident_id, ChangeIncidentStatusDTO(status="resolved"), "legacy-resolve"
-    )
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
+        dto = await service.change_status(
+            principal, incident_id, ChangeIncidentStatusDTO(status="resolved"), "legacy-resolve"
+        )
     assert IncidentView.model_validate(dto).model_dump(mode="json") == snapshot
     async with sessions() as session:
         incident = await session.get(Incident, incident_id)
@@ -275,7 +286,9 @@ async def test_local_cancel_of_pending_run_leaves_consistent_history(
     access = FakeAccessChecker()
     access.allow(project_id, principal.user_id, "project.read", "investigation.run")
     before = datetime.now(UTC)
-    ack = await InvestigationService(sessions, access).cancel(principal, run_id)
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        ack = await InvestigationService(uow, access).cancel(principal, run_id)
     assert ack.status == "canceled"
     async with sessions() as session:
         incident = await session.get(Incident, incident_id)

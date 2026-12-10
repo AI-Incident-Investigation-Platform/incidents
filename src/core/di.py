@@ -15,7 +15,12 @@ from aiip_kit.service_auth.provider import AuthServiceTokenProvider
 from aiip_kit.service_auth.verifier import JwtServiceTokenVerifier
 from dishka import Provider, Scope, provide
 from redis.asyncio import Redis
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from src.api.auth import BrowserAuth, CallbackAuth, ReportAuth
 from src.api.incidents.service import IncidentService
@@ -26,6 +31,7 @@ from src.core.ai.callbacks import CallbackService
 from src.core.ai.client import HttpAiClient
 from src.core.config import cfg
 from src.core.db.models import outbox
+from src.core.db.uow import UnitOfWork
 from src.core.projects.catalog import ProjectsCatalog
 from src.core.projects.config import HttpConfigSource
 from src.core.projects.context import HttpProjectContextSource
@@ -50,6 +56,12 @@ class Resources:
 
 class IncidentsProvider(Provider):
     scope = Scope.APP
+    uow = provide(UnitOfWork, scope=Scope.REQUEST)
+
+    @provide(scope=Scope.REQUEST)
+    async def session(self, sessions: async_sessionmaker) -> AsyncIterator[AsyncSession]:
+        async with sessions() as session:
+            yield session
 
     @provide
     async def resources(self) -> AsyncIterator[Resources]:
@@ -113,10 +125,10 @@ class IncidentsProvider(Provider):
             lambda action: service_tokens.token("ai-backend", [f"ai.investigations.{action}"]),
         )
 
-    @provide
+    @provide(scope=Scope.REQUEST)
     def callbacks(
         self,
-        sessions: async_sessionmaker,
+        uow: UnitOfWork,
         resources: Resources,
         service_tokens: AuthServiceTokenProvider,
     ) -> CallbackService:
@@ -125,7 +137,7 @@ class IncidentsProvider(Provider):
             cfg.projects.url,
             lambda: service_tokens.token("projects", ["projects.config.read"]),
         )
-        return CallbackService(sessions, source)
+        return CallbackService(uow, source)
 
     @provide
     def token_reader(
@@ -138,27 +150,27 @@ class IncidentsProvider(Provider):
             lambda: service_tokens.token("projects", ["projects.tokens.read"]),
         )
 
-    @provide
+    @provide(scope=Scope.REQUEST)
     def incidents(
-        self, sessions: async_sessionmaker, access: DragonflyAccessChecker, resources: Resources
+        self, uow: UnitOfWork, access: DragonflyAccessChecker, resources: Resources
     ) -> IncidentService:
         return IncidentService(
-            sessions,
+            uow,
             access,
             topology=ProjectsTopology(resources.http, cfg.projects.url),
             catalog=ProjectsCatalog(resources.http, cfg.projects.url),
         )
 
-    @provide
+    @provide(scope=Scope.REQUEST)
     def investigations(
-        self, sessions: async_sessionmaker, access: DragonflyAccessChecker
+        self, uow: UnitOfWork, access: DragonflyAccessChecker
     ) -> InvestigationService:
-        return InvestigationService(sessions, access)
+        return InvestigationService(uow, access)
 
-    @provide
+    @provide(scope=Scope.REQUEST)
     def receipts(
         self,
-        sessions: async_sessionmaker,
+        uow: UnitOfWork,
         access: DragonflyAccessChecker,
         token_reader: DragonflyApiTokenReader,
         browser_auth: BrowserAuth,
@@ -166,7 +178,7 @@ class IncidentsProvider(Provider):
         service_tokens: AuthServiceTokenProvider,
     ) -> ReceiptService:
         return ReceiptService(
-            sessions,
+            uow,
             access,
             token_reader,
             browser_auth.authenticate,
@@ -177,34 +189,27 @@ class IncidentsProvider(Provider):
             ),
         )
 
-    @provide
-    def reports(
-        self, sessions: async_sessionmaker, access: DragonflyAccessChecker
-    ) -> ReportService:
-        return ReportService(sessions, access)
+    @provide(scope=Scope.REQUEST)
+    def reports(self, uow: UnitOfWork, access: DragonflyAccessChecker) -> ReportService:
+        return ReportService(uow, access)
 
     @provide
     def relay(self, sessions: async_sessionmaker, resources: Resources) -> OutboxRelay:
         return OutboxRelay(sessions, outbox, resources.publisher)
 
-    @provide
+    @provide(scope=Scope.REQUEST)
     def dispatch(
-        self, sessions: async_sessionmaker, ai: HttpAiClient, callbacks: CallbackService
+        self, uow: UnitOfWork, ai: HttpAiClient, callbacks: CallbackService
     ) -> DispatchWorker:
-        return DispatchWorker(sessions, ai, callbacks)
+        return DispatchWorker(uow, ai, callbacks)
 
-    @provide
-    def alerts(self, sessions: async_sessionmaker) -> AlertWorker:
-        return AlertWorker(sessions)
+    alerts = provide(AlertWorker, scope=Scope.REQUEST)
+    cleanup = provide(CleanupWorker, scope=Scope.REQUEST)
 
-    @provide
-    def cleanup(self, sessions: async_sessionmaker) -> CleanupWorker:
-        return CleanupWorker(sessions)
-
-    @provide
+    @provide(scope=Scope.REQUEST)
     def config(
         self,
-        sessions: async_sessionmaker,
+        uow: UnitOfWork,
         resources: Resources,
         service_tokens: AuthServiceTokenProvider,
     ) -> ConfigWorker:
@@ -213,4 +218,4 @@ class IncidentsProvider(Provider):
             cfg.projects.url,
             lambda: service_tokens.token("projects", ["projects.config.read"]),
         )
-        return ConfigWorker(sessions, source)
+        return ConfigWorker(uow, source)

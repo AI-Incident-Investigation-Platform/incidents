@@ -25,6 +25,7 @@ from src.core.ai.schemas import (
 from src.core.db.models import outbox
 from src.core.db.repositories.investigation_result import InvestigationResultRepository
 from src.core.db.repositories.rca_report import RcaReportRepository
+from src.core.db.uow import UnitOfWork
 from src.core.projects.context import ContextDeployment, ContextService, HttpProjectContextSource
 from tests.support.ai import report as ai_report
 from tests.support.app import app_with_dependencies
@@ -119,18 +120,23 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report(
                 app = app_with_dependencies(
                     monkeypatch,
                     {
-                        IncidentService: incident_service(sessions, access, catalog=FakeCatalog()),
                         BrowserAuth: BrowserAuth(authenticate),
-                        InvestigationService: InvestigationService(sessions, access),
-                        CallbackService: CallbackService(
-                            sessions,
+                        CallbackAuth: CallbackAuth(FakeServiceTokenVerifier("main-ai-sink")),
+                        ReportAuth: ReportAuth(FakeServiceTokenVerifier("incidents")),
+                    },
+                    sessions=sessions,
+                    request_services={
+                        IncidentService: lambda uow: incident_service(
+                            uow, access, catalog=FakeCatalog()
+                        ),
+                        InvestigationService: lambda uow: InvestigationService(uow, access),
+                        CallbackService: lambda uow: CallbackService(
+                            uow,
                             HttpProjectContextSource(
                                 projects_http, "http://projects", projects_token
                             ),
                         ),
-                        CallbackAuth: CallbackAuth(FakeServiceTokenVerifier("main-ai-sink")),
-                        ReportService: ReportService(sessions, access),
-                        ReportAuth: ReportAuth(FakeServiceTokenVerifier("incidents")),
+                        ReportService: lambda uow: ReportService(uow, access),
                     },
                 )
                 async with httpx.AsyncClient(
@@ -188,73 +194,75 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report(
                     )
                     assert started.status_code == 202, started.text
                     investigation_id = UUID(started.json()["id"])
-                    service = callback_service(sessions)
-                    evidence_ids = [uuid7(), uuid7()]
-                    body = AIResultIn(
-                        schema_version="1.0",
-                        event_id=uuid7(),
-                        investigation_id=investigation_id,
-                        incident_id=incident_id,
-                        status="completed",
-                        finished_at=datetime.now(UTC),
-                        report=ai_report(
-                            incident_id,
-                            investigation_id,
-                            summary="Original RCA",
-                            root_cause="DB pool exhausted",
-                            evidence_ids=tuple(evidence_ids),
-                        ),
-                        hypotheses=[],
-                        evidence=[
-                            EvidenceIn(
-                                id=item_id,
-                                investigation_id=investigation_id,
-                                title=f"Evidence {index}",
-                                summary="Observed evidence",
-                                source=SourceLinkIn(source_type="manual"),
-                                service_ids=[],
-                                hypothesis_ids=[],
-                                collected_at=datetime.now(UTC),
-                            )
-                            for index, item_id in enumerate(evidence_ids)
-                        ],
-                        timeline=[],
-                    )
-                    terminal = InvestigationEventIn(
-                        schema_version="1.0",
-                        event_id=uuid7(),
-                        investigation_id=investigation_id,
-                        incident_id=incident_id,
-                        sequence=1,
-                        type="investigation.completed",
-                        occurred_at=body.finished_at,
-                        data={},
-                    )
-                    events_path = f"/api/v1/investigations/{investigation_id}/events"
-                    if event_first:
-                        assert (await service.event(terminal.to_dto())).accepted
-                        waiting = await client.get(events_path)
-                        assert waiting.status_code == 200
-                        assert waiting.json()["items"] == []
-                        async with sessions() as session:
-                            live_event = await session.scalar(
-                                select(outbox.c.body).where(
-                                    outbox.c.body["type"].astext == "investigation.event"
+                    async with sessions() as uow_session:
+                        uow = UnitOfWork(uow_session)
+                        service = callback_service(uow)
+                        evidence_ids = [uuid7(), uuid7()]
+                        body = AIResultIn(
+                            schema_version="1.0",
+                            event_id=uuid7(),
+                            investigation_id=investigation_id,
+                            incident_id=incident_id,
+                            status="completed",
+                            finished_at=datetime.now(UTC),
+                            report=ai_report(
+                                incident_id,
+                                investigation_id,
+                                summary="Original RCA",
+                                root_cause="DB pool exhausted",
+                                evidence_ids=tuple(evidence_ids),
+                            ),
+                            hypotheses=[],
+                            evidence=[
+                                EvidenceIn(
+                                    id=item_id,
+                                    investigation_id=investigation_id,
+                                    title=f"Evidence {index}",
+                                    summary="Observed evidence",
+                                    source=SourceLinkIn(source_type="manual"),
+                                    service_ids=[],
+                                    hypothesis_ids=[],
+                                    collected_at=datetime.now(UTC),
                                 )
-                            )
-                            assert live_event is None
-                    first = await service.result(body.to_dto())
-                    if not event_first:
-                        assert (await service.event(terminal.to_dto())).accepted
-                    assert (await service.event(terminal.to_dto())).deduplicated
-                    history = await client.get(events_path)
-                    assert history.status_code == 200
-                    assert history.json()["items"] == [terminal.model_dump(mode="json")]
-                    second = await service.result(
-                        body.model_copy(
-                            update={"event_id": uuid7(), "status": "failed", "report": None}
-                        ).to_dto()
-                    )
+                                for index, item_id in enumerate(evidence_ids)
+                            ],
+                            timeline=[],
+                        )
+                        terminal = InvestigationEventIn(
+                            schema_version="1.0",
+                            event_id=uuid7(),
+                            investigation_id=investigation_id,
+                            incident_id=incident_id,
+                            sequence=1,
+                            type="investigation.completed",
+                            occurred_at=body.finished_at,
+                            data={},
+                        )
+                        events_path = f"/api/v1/investigations/{investigation_id}/events"
+                        if event_first:
+                            assert (await service.event(terminal.to_dto())).accepted
+                            waiting = await client.get(events_path)
+                            assert waiting.status_code == 200
+                            assert waiting.json()["items"] == []
+                            async with sessions() as session:
+                                live_event = await session.scalar(
+                                    select(outbox.c.body).where(
+                                        outbox.c.body["type"].astext == "investigation.event"
+                                    )
+                                )
+                                assert live_event is None
+                        first = await service.result(body.to_dto())
+                        if not event_first:
+                            assert (await service.event(terminal.to_dto())).accepted
+                        assert (await service.event(terminal.to_dto())).deduplicated
+                        history = await client.get(events_path)
+                        assert history.status_code == 200
+                        assert history.json()["items"] == [terminal.model_dump(mode="json")]
+                        second = await service.result(
+                            body.model_copy(
+                                update={"event_id": uuid7(), "status": "failed", "report": None}
+                            ).to_dto()
+                        )
                     assert first.accepted
                     report_path = f"/internal/v1/investigations/{investigation_id}/report"
                     for audience, status_code in (("incidents", 200), ("main-ai-sink", 401)):

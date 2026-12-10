@@ -14,6 +14,7 @@ from src.api.investigations.service import InvestigationService
 from src.api.reports.service import ReportService
 from src.core.ai.schemas import InvestigationEventIn
 from src.core.db.models import InvestigationEvent, outbox
+from src.core.db.uow import UnitOfWork
 from tests.support.catalog import FakeCatalog
 from tests.support.projects import callback_service, incident_service
 
@@ -38,21 +39,25 @@ async def test_events_pagination_and_report_permission() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
-                    principal,
-                    CreateIncidentDTO(
-                        title="Event replay",
-                        project_id=project_id,
-                        environment_id=environment_id,
-                        service_ids=[],
-                        severity="high",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-                run = await InvestigationService(sessions, access).start(
-                    principal, incident.id, None, "events"
-                )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    incident = await incident_service(uow, access, catalog=FakeCatalog()).create(
+                        principal,
+                        CreateIncidentDTO(
+                            title="Event replay",
+                            project_id=project_id,
+                            environment_id=environment_id,
+                            service_ids=[],
+                            severity="high",
+                            detected_at=datetime.now(UTC),
+                        ),
+                        "Bearer test",
+                    )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    run = await InvestigationService(uow, access).start(
+                        principal, incident.id, None, "events"
+                    )
                 async with sessions.begin() as session:
                     for sequence in (1, 2, 3):
                         session.add(
@@ -65,27 +70,31 @@ async def test_events_pagination_and_report_permission() -> None:
                                 occurred_at=datetime.now(UTC),
                             )
                         )
-                reports = ReportService(sessions, access)
-                first = await reports.events(principal, run.id, after_sequence=0, limit=2)
-                assert [item["sequence"] for item in first.items] == [1, 2]
-                assert first.next_cursor == "2"
-                second = await reports.events(
-                    principal, run.id, after_sequence=int(first.next_cursor), limit=2
-                )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    reports = ReportService(uow, access)
+                    first = await reports.events(principal, run.id, after_sequence=0, limit=2)
+                    assert [item["sequence"] for item in first.items] == [1, 2]
+                    assert first.next_cursor == "2"
+                    second = await reports.events(
+                        principal, run.id, after_sequence=int(first.next_cursor), limit=2
+                    )
                 assert [item["sequence"] for item in second.items] == [3]
                 assert second.next_cursor is None
-                ack = await callback_service(sessions).event(
-                    InvestigationEventIn(
-                        schema_version="1.0",
-                        event_id=uuid7(),
-                        investigation_id=run.id,
-                        incident_id=incident.id,
-                        sequence=4,
-                        type="investigation.progress",
-                        occurred_at=datetime.now(UTC),
-                        data={"current_step": 1},
-                    ).to_dto()
-                )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    ack = await callback_service(uow).event(
+                        InvestigationEventIn(
+                            schema_version="1.0",
+                            event_id=uuid7(),
+                            investigation_id=run.id,
+                            incident_id=incident.id,
+                            sequence=4,
+                            type="investigation.progress",
+                            occurred_at=datetime.now(UTC),
+                            data={"current_step": 1},
+                        ).to_dto()
+                    )
                 assert ack.accepted
                 async with sessions() as session:
                     destinations = (

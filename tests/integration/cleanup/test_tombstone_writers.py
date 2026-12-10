@@ -13,7 +13,12 @@ from aiip_kit.messaging.message import MessageV1
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from src.api.incidents.dto import ChangeIncidentStatusDTO, CreateIncidentDTO, CreateReviewDTO
+from src.api.incidents.dto import (
+    ChangeIncidentStatusDTO,
+    CreateIncidentDTO,
+    CreateReviewDTO,
+    ReviewDTO,
+)
 from src.api.investigations.service import InvestigationService
 from src.core.ai.schemas import AIResultIn, InvestigationEventIn
 from src.core.db.dto.dispatch import CancelClaim, DispatchClaim, ResultClaim
@@ -34,10 +39,10 @@ from src.core.db.models import (
 from src.core.db.repositories.cleanup import CleanupRepository
 from src.core.db.repositories.dispatch import DispatchRepository
 from src.core.db.repositories.incident import IncidentRepository
-from src.worker.cleanup import CleanupWorker
+from src.core.db.uow import UnitOfWork
 from tests.support.ai import result_payload
 from tests.support.catalog import FakeCatalog
-from tests.support.projects import callback_service, incident_service
+from tests.support.projects import callback_service, handle_cleanup, incident_service
 
 
 @pytest_asyncio.fixture
@@ -136,64 +141,70 @@ async def test_tombstone_blocks_all_writers_and_dispatch(
     # ACL намеренно остаётся разрешающим: локальная tombstone сильнее кеша прав.
     async with sessions.begin() as session:
         await CleanupRepository(session).mark_deleting(project_id, 1)
-    incidents = incident_service(sessions, access, catalog=FakeCatalog())
-    investigations = InvestigationService(sessions, access)
-    callbacks = callback_service(sessions)
 
     async def write() -> None:
-        match action:
-            case "create":
-                await incidents.create(
-                    principal,
-                    CreateIncidentDTO(
-                        project_id=project_id,
-                        environment_id=uuid7(),
-                        title="Late",
-                        service_ids=[],
-                        severity="high",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-            case "patch":
-                await incidents.patch(principal, incident_id, {"title": "Late"}, 1, "Bearer test")
-            case "status":
-                await incidents.change_status(
-                    principal, incident_id, ChangeIncidentStatusDTO(status="resolved")
-                )
-            case "review":
-                await incidents.add_review(
-                    principal,
-                    incident_id,
-                    CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Late"),
-                )
-            case "start":
-                await investigations.start(principal, incident_id, None, "late")
-            case "cancel":
-                await investigations.cancel(principal, run_id)
-            case "retry":
-                await investigations.retry(principal, run_id, "late")
-            case "event":
-                await callbacks.event(
-                    InvestigationEventIn(
-                        schema_version="1.0",
-                        event_id=uuid7(),
-                        investigation_id=run_id,
-                        incident_id=incident_id,
-                        sequence=1,
-                        type="investigation.started",
-                        occurred_at=datetime.now(UTC),
-                        data={"current_step": 1},
-                    ).to_dto()
-                )
-            case "result":
-                await callbacks.result(
-                    AIResultIn.model_validate(
-                        result_payload(incident_id, run_id, summary="Late")
-                    ).to_dto()
-                )
-            case _:
-                raise AssertionError(action)
+        async with sessions() as uow_session:
+            uow = UnitOfWork(uow_session)
+            incidents = incident_service(uow, access, catalog=FakeCatalog())
+            investigations = InvestigationService(uow, access)
+            callbacks = callback_service(uow)
+            match action:
+                case "create":
+                    await incidents.create(
+                        principal,
+                        CreateIncidentDTO(
+                            project_id=project_id,
+                            environment_id=uuid7(),
+                            title="Late",
+                            service_ids=[],
+                            severity="high",
+                            detected_at=datetime.now(UTC),
+                        ),
+                        "Bearer test",
+                    )
+                case "patch":
+                    await incidents.patch(
+                        principal, incident_id, {"title": "Late"}, 1, "Bearer test"
+                    )
+                case "status":
+                    await incidents.change_status(
+                        principal, incident_id, ChangeIncidentStatusDTO(status="resolved")
+                    )
+                case "review":
+                    await incidents.add_review(
+                        principal,
+                        incident_id,
+                        CreateReviewDTO(
+                            investigation_id=run_id, decision="confirmed", comment="Late"
+                        ),
+                    )
+                case "start":
+                    await investigations.start(principal, incident_id, None, "late")
+                case "cancel":
+                    await investigations.cancel(principal, run_id)
+                case "retry":
+                    await investigations.retry(principal, run_id, "late")
+                case "event":
+                    await callbacks.event(
+                        InvestigationEventIn(
+                            schema_version="1.0",
+                            event_id=uuid7(),
+                            investigation_id=run_id,
+                            incident_id=incident_id,
+                            sequence=1,
+                            type="investigation.started",
+                            occurred_at=datetime.now(UTC),
+                            data={"current_step": 1},
+                        ).to_dto()
+                    )
+                case "result":
+                    await callbacks.result(
+                        AIResultIn.model_validate(
+                            result_payload(incident_id, run_id, summary="Late")
+                        ).to_dto()
+                    )
+                case _:
+                    raise AssertionError(action)
 
     if action.startswith(("claim_", "apply_")):
         async with sessions.begin() as session:
@@ -240,7 +251,8 @@ async def test_tombstone_blocks_all_writers_and_dispatch(
         ):
             assert await session.scalar(select(func.count()).select_from(model)) == 0
         assert await session.scalar(select(func.count()).select_from(outbox)) == 0
-    await CleanupWorker(sessions).handle(
+    await handle_cleanup(
+        sessions,
         MessageV1.event(
             "project.deleting", "projects", {}, project_id=project_id, lifecycle_version=1
         ),
@@ -276,18 +288,24 @@ async def test_writer_holds_project_gate_until_commit_before_cleanup(
 
     monkeypatch.setattr(IncidentRepository, "get", pause)
     try:
-        writer = asyncio.create_task(
-            incident_service(sessions, access, catalog=FakeCatalog()).add_review(
-                principal,
-                incident_id,
-                CreateReviewDTO(
-                    investigation_id=run_id, decision="confirmed", comment="Before delete"
-                ),
-            )
-        )
+
+        async def add_review() -> ReviewDTO:
+            async with sessions() as session:
+                return await incident_service(
+                    UnitOfWork(session), access, catalog=FakeCatalog()
+                ).add_review(
+                    principal,
+                    incident_id,
+                    CreateReviewDTO(
+                        investigation_id=run_id, decision="confirmed", comment="Before delete"
+                    ),
+                )
+
+        writer = asyncio.create_task(add_review())
         await asyncio.wait_for(locked.wait(), timeout=10)
         cleanup = asyncio.create_task(
-            CleanupWorker(sessions).handle(
+            handle_cleanup(
+                sessions,
                 MessageV1.event(
                     "project.deleting", "projects", {}, project_id=project_id, lifecycle_version=1
                 ),

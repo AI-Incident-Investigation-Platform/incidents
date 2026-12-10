@@ -14,9 +14,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from src.api.incidents.dto import CreateIncidentDTO
 from src.api.investigations.service import InvestigationService
 from src.core.db.models import Incident, ProjectTombstone, outbox
-from src.worker.cleanup import CleanupWorker
+from src.core.db.uow import UnitOfWork
 from tests.support.catalog import FakeCatalog
-from tests.support.projects import incident_service
+from tests.support.projects import handle_cleanup, incident_service
 
 
 @pytest.mark.asyncio
@@ -39,45 +39,12 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
-                    principal,
-                    CreateIncidentDTO(
-                        title="Cleanup case",
-                        project_id=project_id,
-                        environment_id=environment_id,
-                        service_ids=[],
-                        severity="low",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-                await InvestigationService(sessions, access).start(
-                    principal, incident.id, None, "cleanup-start"
-                )
-                command = MessageV1.event(
-                    "project.deleting",
-                    "projects",
-                    {"project_id": str(project_id)},
-                    project_id=project_id,
-                    lifecycle_version=2,
-                )
-                worker = CleanupWorker(sessions)
-                await worker.handle(command, 1)
-                await worker.handle(command, 2)
-                another_project = uuid7()
-                corrupted_replay = command.model_copy(
-                    update={
-                        "project_id": another_project,
-                        "data": {"project_id": str(another_project)},
-                    }
-                )
-                with pytest.raises(InboxConflictError):
-                    await worker.handle(corrupted_replay, 3)
-                with pytest.raises(ProjectNotFoundError):
-                    await incident_service(sessions, access, catalog=FakeCatalog()).create(
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    incident = await incident_service(uow, access, catalog=FakeCatalog()).create(
                         principal,
                         CreateIncidentDTO(
-                            title="Late incident",
+                            title="Cleanup case",
                             project_id=project_id,
                             environment_id=environment_id,
                             service_ids=[],
@@ -86,6 +53,44 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                         ),
                         "Bearer test",
                     )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    await InvestigationService(uow, access).start(
+                        principal, incident.id, None, "cleanup-start"
+                    )
+                command = MessageV1.event(
+                    "project.deleting",
+                    "projects",
+                    {"project_id": str(project_id)},
+                    project_id=project_id,
+                    lifecycle_version=2,
+                )
+                await handle_cleanup(sessions, command, 1)
+                await handle_cleanup(sessions, command, 2)
+                another_project = uuid7()
+                corrupted_replay = command.model_copy(
+                    update={
+                        "project_id": another_project,
+                        "data": {"project_id": str(another_project)},
+                    }
+                )
+                with pytest.raises(InboxConflictError):
+                    await handle_cleanup(sessions, corrupted_replay, 3)
+                with pytest.raises(ProjectNotFoundError):
+                    async with sessions() as uow_session:
+                        uow = UnitOfWork(uow_session)
+                        await incident_service(uow, access, catalog=FakeCatalog()).create(
+                            principal,
+                            CreateIncidentDTO(
+                                title="Late incident",
+                                project_id=project_id,
+                                environment_id=environment_id,
+                                service_ids=[],
+                                severity="low",
+                                detected_at=datetime.now(UTC),
+                            ),
+                            "Bearer test",
+                        )
                 async with sessions() as session:
                     assert await session.get(Incident, incident.id) is None
                     marker = await session.get(ProjectTombstone, project_id)

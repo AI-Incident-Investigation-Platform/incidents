@@ -47,13 +47,16 @@ def resources(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         await stop.wait()
 
     relay = SimpleNamespace(run=work)
-    dispatch = SimpleNamespace(run=work)
     monkeypatch.setattr(di, "create_async_engine", lambda *args, **kwargs: engine)
     monkeypatch.setattr(di.httpx, "AsyncClient", lambda *args, **kwargs: http)
     monkeypatch.setattr(di.Redis, "from_url", lambda *args, **kwargs: redis)
     monkeypatch.setattr(di, "AmqpPublisher", lambda *args, **kwargs: publisher)
     monkeypatch.setattr(di, "OutboxRelay", lambda *args, **kwargs: relay)
-    monkeypatch.setattr(di, "DispatchWorker", lambda *args, **kwargs: dispatch)
+
+    async def run_dispatch(_container: object, stop: asyncio.Event) -> None:
+        await stop.wait()
+
+    monkeypatch.setattr(runtime, "run_dispatch", run_dispatch)
     monkeypatch.setattr(runtime.aio_pika, "connect_robust", connect)
     monkeypatch.setattr(runtime, "start_alert_consumer", alert)
     monkeypatch.setattr(project_events, "Consumer", lambda *args, **kwargs: consumer)

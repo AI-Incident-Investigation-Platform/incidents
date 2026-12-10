@@ -14,6 +14,7 @@ from src.api.investigations.service import InvestigationService
 from src.core.ai.client import FakeAiClient
 from src.core.db.models import Incident, InvestigationResult, outbox
 from src.core.db.repositories.investigation import InvestigationRepository
+from src.core.db.uow import UnitOfWork
 from src.worker.dispatch import DispatchWorker
 from tests.support.ai import report
 from tests.support.catalog import FakeCatalog
@@ -40,55 +41,61 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
-                    principal,
-                    CreateIncidentDTO(
-                        title="CPU high",
-                        project_id=project_id,
-                        environment_id=environment_id,
-                        service_ids=[],
-                        severity="high",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-                run = await InvestigationService(sessions, access).start(
-                    principal, incident.id, None, "lost-response"
-                )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    incident = await incident_service(uow, access, catalog=FakeCatalog()).create(
+                        principal,
+                        CreateIncidentDTO(
+                            title="CPU high",
+                            project_id=project_id,
+                            environment_id=environment_id,
+                            service_ids=[],
+                            severity="high",
+                            detected_at=datetime.now(UTC),
+                        ),
+                        "Bearer test",
+                    )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    run = await InvestigationService(uow, access).start(
+                        principal, incident.id, None, "lost-response"
+                    )
                 ai = FakeAiClient()
                 ai.lose_start_response = True
-                worker = DispatchWorker(sessions, ai, callback_service(sessions))
-                assert await worker.run_once()
-                async with sessions.begin() as session:
-                    row = await InvestigationRepository(session).get(run.id)
-                    assert row is not None and row.admission_state == "unknown"
-                    row.next_start_at = datetime.now(UTC) - timedelta(seconds=1)
-                assert await worker.run_once()
-                async with sessions() as session:
-                    row = await InvestigationRepository(session).get(run.id)
-                    assert row is not None and row.admission_state == "admitted"
-                assert len(ai.starts) == 1
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    worker = DispatchWorker(uow, ai, callback_service(uow))
+                    assert await worker.run_once()
+                    async with sessions.begin() as session:
+                        row = await InvestigationRepository(session).get(run.id)
+                        assert row is not None and row.admission_state == "unknown"
+                        row.next_start_at = datetime.now(UTC) - timedelta(seconds=1)
+                    assert await worker.run_once()
+                    async with sessions() as session:
+                        row = await InvestigationRepository(session).get(run.id)
+                        assert row is not None and row.admission_state == "admitted"
+                    assert len(ai.starts) == 1
 
-                ai.results[run.id] = {
-                    "schema_version": "1.0",
-                    "event_id": str(uuid7()),
-                    "investigation_id": str(run.id),
-                    "incident_id": str(incident.id),
-                    "status": "inconclusive",
-                    "finished_at": datetime.now(UTC).isoformat(),
-                    "report": report(
-                        incident.id,
-                        run.id,
-                        outcome="inconclusive",
-                        summary="Недостаточно данных",
-                        root_cause=None,
-                    ).model_dump(mode="json"),
-                    "hypotheses": [],
-                    "evidence": [],
-                    "timeline": [],
-                }
-                assert await worker.run_once()
-                assert not await worker.run_once()
+                    ai.results[run.id] = {
+                        "schema_version": "1.0",
+                        "event_id": str(uuid7()),
+                        "investigation_id": str(run.id),
+                        "incident_id": str(incident.id),
+                        "status": "inconclusive",
+                        "finished_at": datetime.now(UTC).isoformat(),
+                        "report": report(
+                            incident.id,
+                            run.id,
+                            outcome="inconclusive",
+                            summary="Недостаточно данных",
+                            root_cause=None,
+                        ).model_dump(mode="json"),
+                        "hypotheses": [],
+                        "evidence": [],
+                        "timeline": [],
+                    }
+                    assert await worker.run_once()
+                    assert not await worker.run_once()
                 async with sessions() as session:
                     result = await session.get(InvestigationResult, run.id)
                     current = await session.get(Incident, incident.id)
@@ -120,54 +127,58 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
-                    principal,
-                    CreateIncidentDTO(
-                        title="Cancel uncertain start",
-                        project_id=project_id,
-                        environment_id=environment_id,
-                        service_ids=[],
-                        severity="high",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-                service = InvestigationService(sessions, access)
-                run = await service.start(principal, incident.id, None, "cancel-unknown")
-                ai = FakeAiClient()
-                ai.lose_start_response = True
-                worker = DispatchWorker(sessions, ai, callback_service(sessions))
-                assert await worker.run_once()
-                await service.cancel(principal, run.id)
-                assert await worker.run_once()
-                assert ai.cancels == [run.id]
-                async with sessions() as session:
-                    row = await InvestigationRepository(session).get(run.id)
-                    assert row is not None and row.cancel_delivered_at is not None
-                second_incident = await incident_service(
-                    sessions, access, catalog=FakeCatalog()
-                ).create(
-                    principal,
-                    CreateIncidentDTO(
-                        title="Start never admitted",
-                        project_id=project_id,
-                        environment_id=environment_id,
-                        service_ids=[],
-                        severity="high",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-                second = await service.start(
-                    principal, second_incident.id, None, "cancel-not-found"
-                )
-                async with sessions.begin() as session:
-                    row = await InvestigationRepository(session).get(second.id)
-                    assert row is not None
-                    row.admission_state = "unknown"
-                    row.deadline = datetime.now(UTC) - timedelta(seconds=1)
-                await service.cancel(principal, second.id)
-                assert await worker.run_once()
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    incident = await incident_service(uow, access, catalog=FakeCatalog()).create(
+                        principal,
+                        CreateIncidentDTO(
+                            title="Cancel uncertain start",
+                            project_id=project_id,
+                            environment_id=environment_id,
+                            service_ids=[],
+                            severity="high",
+                            detected_at=datetime.now(UTC),
+                        ),
+                        "Bearer test",
+                    )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    service = InvestigationService(uow, access)
+                    run = await service.start(principal, incident.id, None, "cancel-unknown")
+                    ai = FakeAiClient()
+                    ai.lose_start_response = True
+                    worker = DispatchWorker(uow, ai, callback_service(uow))
+                    assert await worker.run_once()
+                    await service.cancel(principal, run.id)
+                    assert await worker.run_once()
+                    assert ai.cancels == [run.id]
+                    async with sessions() as session:
+                        row = await InvestigationRepository(session).get(run.id)
+                        assert row is not None and row.cancel_delivered_at is not None
+                    second_incident = await incident_service(
+                        uow, access, catalog=FakeCatalog()
+                    ).create(
+                        principal,
+                        CreateIncidentDTO(
+                            title="Start never admitted",
+                            project_id=project_id,
+                            environment_id=environment_id,
+                            service_ids=[],
+                            severity="high",
+                            detected_at=datetime.now(UTC),
+                        ),
+                        "Bearer test",
+                    )
+                    second = await service.start(
+                        principal, second_incident.id, None, "cancel-not-found"
+                    )
+                    async with sessions.begin() as session:
+                        row = await InvestigationRepository(session).get(second.id)
+                        assert row is not None
+                        row.admission_state = "unknown"
+                        row.deadline = datetime.now(UTC) - timedelta(seconds=1)
+                    await service.cancel(principal, second.id)
+                    assert await worker.run_once()
                 async with sessions() as session:
                     row = await InvestigationRepository(session).get(second.id)
                     assert row is not None and row.status == "timed_out"
@@ -203,46 +214,50 @@ async def test_deadline_closes_attempt_and_releases_incident() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                incident = await incident_service(sessions, access, catalog=FakeCatalog()).create(
-                    principal,
-                    CreateIncidentDTO(
-                        title="AI deadline",
-                        project_id=project_id,
-                        environment_id=environment_id,
-                        service_ids=[],
-                        severity="high",
-                        detected_at=datetime.now(UTC),
-                    ),
-                    "Bearer test",
-                )
-                service = InvestigationService(sessions, access)
-                run = await service.start(principal, incident.id, None, "timeout")
-                async with sessions.begin() as session:
-                    row = await InvestigationRepository(session).get(run.id)
-                    assert row is not None
-                    row.deadline = datetime.now(UTC) - timedelta(seconds=1)
-                ai = FakeAiClient()
-                worker = DispatchWorker(sessions, ai, callback_service(sessions))
-                assert await worker.run_once()
-                assert not await worker.run_once()
-                assert ai.starts == []
-                async with sessions() as session:
-                    row = await InvestigationRepository(session).get(run.id)
-                    result = await session.get(InvestigationResult, run.id)
-                    current = await session.get(Incident, incident.id)
-                    assert row is not None and row.status == "timed_out"
-                    assert result is not None and result.status == "timed_out"
-                    assert current is not None and current.status == "open"
-                    messages = (await session.execute(select(outbox.c.body))).scalars().all()
-                    assert (
-                        sum(
-                            body["type"] == "investigation.finished"
-                            and body["data"]["investigation_id"] == str(run.id)
-                            for body in messages
-                        )
-                        == 1
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    incident = await incident_service(uow, access, catalog=FakeCatalog()).create(
+                        principal,
+                        CreateIncidentDTO(
+                            title="AI deadline",
+                            project_id=project_id,
+                            environment_id=environment_id,
+                            service_ids=[],
+                            severity="high",
+                            detected_at=datetime.now(UTC),
+                        ),
+                        "Bearer test",
                     )
-                retry = await service.retry(principal, run.id, "retry-after-timeout")
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    service = InvestigationService(uow, access)
+                    run = await service.start(principal, incident.id, None, "timeout")
+                    async with sessions.begin() as session:
+                        row = await InvestigationRepository(session).get(run.id)
+                        assert row is not None
+                        row.deadline = datetime.now(UTC) - timedelta(seconds=1)
+                    ai = FakeAiClient()
+                    worker = DispatchWorker(uow, ai, callback_service(uow))
+                    assert await worker.run_once()
+                    assert not await worker.run_once()
+                    assert ai.starts == []
+                    async with sessions() as session:
+                        row = await InvestigationRepository(session).get(run.id)
+                        result = await session.get(InvestigationResult, run.id)
+                        current = await session.get(Incident, incident.id)
+                        assert row is not None and row.status == "timed_out"
+                        assert result is not None and result.status == "timed_out"
+                        assert current is not None and current.status == "open"
+                        messages = (await session.execute(select(outbox.c.body))).scalars().all()
+                        assert (
+                            sum(
+                                body["type"] == "investigation.finished"
+                                and body["data"]["investigation_id"] == str(run.id)
+                                for body in messages
+                            )
+                            == 1
+                        )
+                    retry = await service.retry(principal, run.id, "retry-after-timeout")
                 assert retry.attempt == 2
             finally:
                 await transaction.rollback()

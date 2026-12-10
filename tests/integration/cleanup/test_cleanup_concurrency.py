@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from src.core.db.models import Evidence, Incident, Investigation, ProjectTombstone, inbox, outbox
 from src.core.db.repositories.cleanup import CleanupRepository
-from src.worker.cleanup import CleanupWorker
+from tests.support.projects import handle_cleanup
 
 
 @pytest_asyncio.fixture
@@ -88,10 +88,8 @@ async def test_cleanup_retry_chain_and_project_isolation(
     await seed_project(sessions, project_id, attempts=501)
     other_incident = await seed_project(sessions, other_id)
     message = deleting(project_id)
-    worker = CleanupWorker(sessions)
-
-    await asyncio.wait_for(worker.handle(message, 1), timeout=60)
-    await worker.handle(message, 2)
+    await asyncio.wait_for(handle_cleanup(sessions, message, 1), timeout=60)
+    await handle_cleanup(sessions, message, 2)
 
     async with sessions() as session:
         assert await session.scalar(select(Incident.id)) == other_incident
@@ -134,11 +132,11 @@ async def test_concurrent_payload_conflict_has_no_losing_project_effects(
         await original(repository, target, lifecycle_version)
 
     monkeypatch.setattr(CleanupRepository, "mark_deleting", pause)
-    winner = asyncio.create_task(CleanupWorker(sessions).handle(message, 1))
+    winner = asyncio.create_task(handle_cleanup(sessions, message, 1))
     loser = None
     try:
         await asyncio.wait_for(reserved.wait(), timeout=10)
-        loser = asyncio.create_task(CleanupWorker(sessions).handle(conflicting, 1))
+        loser = asyncio.create_task(handle_cleanup(sessions, conflicting, 1))
 
         async def wait_for_reservation_lock() -> None:
             async with sessions() as session:
@@ -205,7 +203,7 @@ async def test_reservation_survives_partial_cleanup_without_premature_completion
 
     monkeypatch.setattr(CleanupRepository, "delete_batch", fail_after_committed_batch)
     with pytest.raises(RuntimeError, match="Injected cleanup interruption"):
-        await CleanupWorker(sessions).handle(message, 1)
+        await handle_cleanup(sessions, message, 1)
     async with sessions() as session:
         assert await session.get(Incident, incident_id) is not None
         assert await session.get(ProjectTombstone, project_id) is not None
@@ -216,10 +214,10 @@ async def test_reservation_survives_partial_cleanup_without_premature_completion
         update={"project_id": other_id, "data": {"project_id": str(other_id)}}
     )
     with pytest.raises(InboxConflictError):
-        await CleanupWorker(sessions).handle(conflicting, 2)
+        await handle_cleanup(sessions, conflicting, 2)
     monkeypatch.setattr(CleanupRepository, "delete_batch", original)
-    await CleanupWorker(sessions).handle(message, 2)
-    await CleanupWorker(sessions).handle(message, 3)
+    await handle_cleanup(sessions, message, 2)
+    await handle_cleanup(sessions, message, 3)
     async with sessions() as session:
         assert await session.get(Incident, incident_id) is None
         assert await session.get(ProjectTombstone, other_id) is None
@@ -236,8 +234,8 @@ async def test_concurrent_identical_cleanup_emits_one_completion(
     message = deleting(project_id)
     await asyncio.wait_for(
         asyncio.gather(
-            CleanupWorker(sessions).handle(message, 1),
-            CleanupWorker(sessions).handle(message, 2),
+            handle_cleanup(sessions, message, 1),
+            handle_cleanup(sessions, message, 2),
         ),
         timeout=15,
     )

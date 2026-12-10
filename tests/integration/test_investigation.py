@@ -48,9 +48,14 @@ async def test_start_is_idempotent_and_retry_creates_next_attempt(
                 app = app_with_dependencies(
                     monkeypatch,
                     {
-                        IncidentService: incident_service(sessions, access, catalog=FakeCatalog()),
                         BrowserAuth: BrowserAuth(authenticate),
-                        InvestigationService: InvestigationService(sessions, access),
+                    },
+                    sessions=sessions,
+                    request_services={
+                        IncidentService: lambda uow: incident_service(
+                            uow, access, catalog=FakeCatalog()
+                        ),
+                        InvestigationService: lambda uow: InvestigationService(uow, access),
                     },
                 )
                 async with httpx.AsyncClient(

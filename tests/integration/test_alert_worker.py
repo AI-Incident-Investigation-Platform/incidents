@@ -9,7 +9,7 @@ from aiip_kit.access.checker import FakeAccessChecker
 from aiip_kit.access.model import Principal
 from aiip_kit.messaging.message import MessageV1
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.api.reports.service import ReportService
 from src.core.db.models import (
@@ -19,8 +19,16 @@ from src.core.db.models import (
     Investigation,
     ProjectConfig,
 )
+from src.core.db.uow import UnitOfWork
 from src.worker.alerts.consumer import handle_alert_command
 from src.worker.alerts.service import AlertWorker
+
+
+async def handle_alert(
+    sessions: async_sessionmaker[AsyncSession], message: MessageV1, attempt: int
+) -> None:
+    async with sessions() as session:
+        await handle_alert_command(AlertWorker(UnitOfWork(session)), message, attempt)
 
 
 def _alert_command(
@@ -95,7 +103,7 @@ async def test_alert_deduplication_and_new_episode() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                handle = partial(handle_alert_command, AlertWorker(sessions))
+                handle = partial(handle_alert, sessions)
                 receipt1, receipt2, receipt3 = (str(uuid7()) for _ in range(3))
                 first = command(receipt1, "event-1")
                 await handle(first, 1)
@@ -176,7 +184,7 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                             },
                         )
                     )
-                handle = partial(handle_alert_command, AlertWorker(sessions))
+                handle = partial(handle_alert, sessions)
                 for number in (1, 2):
                     command = MessageV1.command(
                         "alert.received",
@@ -227,14 +235,16 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                 user_id, session_id = uuid7(), uuid7()
                 access = FakeAccessChecker()
                 access.allow(project_id, user_id, "project.read")
-                reports = ReportService(sessions, access)
-                principal = Principal(user_id=user_id, session_id=session_id)
-                first_page = await reports.alerts(principal, incidents[0].id, 1, None)
-                assert len(first_page.items) == 1
-                assert first_page.next_cursor is not None
-                second_page = await reports.alerts(
-                    principal, incidents[0].id, 1, first_page.next_cursor
-                )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    reports = ReportService(uow, access)
+                    principal = Principal(user_id=user_id, session_id=session_id)
+                    first_page = await reports.alerts(principal, incidents[0].id, 1, None)
+                    assert len(first_page.items) == 1
+                    assert first_page.next_cursor is not None
+                    second_page = await reports.alerts(
+                        principal, incidents[0].id, 1, first_page.next_cursor
+                    )
                 assert len(second_page.items) == 1
                 assert second_page.next_cursor is None
                 assert first_page.items[0].id != second_page.items[0].id
@@ -262,7 +272,7 @@ async def test_expired_receipt_can_be_processed_by_fresh_delivery() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                handle = partial(handle_alert_command, AlertWorker(sessions))
+                handle = partial(handle_alert, sessions)
                 command = _alert_command(
                     project_id, environment_id, token_id, receipt_id, "event-1", now
                 )
@@ -306,7 +316,7 @@ async def test_resolved_incident_does_not_continue_correlation_slot() -> None:
                 sessions = async_sessionmaker(
                     bind=connection, join_transaction_mode="create_savepoint"
                 )
-                handle = partial(handle_alert_command, AlertWorker(sessions))
+                handle = partial(handle_alert, sessions)
                 first_id, next_id = uuid7(), uuid7()
                 await handle(
                     _alert_command(project_id, environment_id, token_id, first_id, "one", now),

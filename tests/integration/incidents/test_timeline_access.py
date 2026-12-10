@@ -15,6 +15,7 @@ from src.api.incidents.service import IncidentService
 from src.api.reports.service import ReportService
 from src.core.db.enums import TimelineMilestone
 from src.core.db.models import Incident, Investigation, Review, TimelineEntry
+from src.core.db.uow import UnitOfWork
 from tests.support.app import app_with_dependencies
 from tests.support.catalog import FakeCatalog
 from tests.support.projects import incident_service
@@ -121,9 +122,12 @@ async def test_timeline_and_review_permission_matrix(
     app = app_with_dependencies(
         monkeypatch,
         {
-            IncidentService: incident_service(sessions, access, catalog=FakeCatalog()),
             BrowserAuth: BrowserAuth(authenticate),
-            ReportService: ReportService(sessions, access),
+        },
+        sessions=sessions,
+        request_services={
+            IncidentService: lambda uow: incident_service(uow, access, catalog=FakeCatalog()),
+            ReportService: lambda uow: ReportService(uow, access),
         },
     )
     paths = app.openapi()["paths"]
@@ -176,21 +180,23 @@ async def test_milestone_pagination_filters_before_limit_and_rechecks_grant(
     principal = Principal(user_id=uuid7(), session_id=uuid7())
     access = FakeAccessChecker()
     access.allow(project_id, principal.user_id, "project.read", "report.read")
-    service = incident_service(sessions, access, catalog=FakeCatalog())
-    first = await service.timeline(principal, incident_id, limit=1)
-    assert first.items[0].event_type == "ai.finding"
-    assert first.next_cursor is not None
-    access.grants[project_id][principal.user_id].remove("report.read")
-    cursor: str | None = first.next_cursor
-    seen = []
-    while True:
-        page = await service.timeline(principal, incident_id, limit=1, cursor=cursor)
-        assert len(page.items) == 1
-        assert page.items[0].description == ""
-        assert page.items[0].source == {"source_type": "manual"}
-        seen.append(page.items[0].event_type)
-        cursor = page.next_cursor
-        if cursor is None:
-            break
+    async with sessions() as uow_session:
+        uow = UnitOfWork(uow_session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
+        first = await service.timeline(principal, incident_id, limit=1)
+        assert first.items[0].event_type == "ai.finding"
+        assert first.next_cursor is not None
+        access.grants[project_id][principal.user_id].remove("report.read")
+        cursor: str | None = first.next_cursor
+        seen = []
+        while True:
+            page = await service.timeline(principal, incident_id, limit=1, cursor=cursor)
+            assert len(page.items) == 1
+            assert page.items[0].description == ""
+            assert page.items[0].source == {"source_type": "manual"}
+            seen.append(page.items[0].event_type)
+            cursor = page.next_cursor
+            if cursor is None:
+                break
     assert seen == list(reversed(TimelineMilestone))
     assert len(set(seen)) == len(TimelineMilestone)

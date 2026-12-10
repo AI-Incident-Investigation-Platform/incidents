@@ -17,6 +17,7 @@ from src.core.db.dto.dispatch import CancelClaim
 from src.core.db.models import Incident, Investigation, RcaReport, outbox
 from src.core.db.repositories.dispatch import DispatchRepository
 from src.core.db.repositories.investigation import InvestigationRepository
+from src.core.db.uow import UnitOfWork
 from tests.support.ai import result_payload
 from tests.support.projects import callback_service
 
@@ -63,11 +64,13 @@ async def test_commands_reload_state_after_incident_lock(
     lease_token = uuid7()
 
     async def perform() -> CancelAckDTO | InvestigationDetailsDTO | None:
-        service = InvestigationService(sessions, access)
-        if action == "retry":
-            return await service.retry(principal, run_id, "retry-race")
-        if action == "cancel":
-            return await service.cancel(principal, run_id)
+        async with sessions() as uow_session:
+            uow = UnitOfWork(uow_session)
+            service = InvestigationService(uow, access)
+            if action == "retry":
+                return await service.retry(principal, run_id, "retry-race")
+            if action == "cancel":
+                return await service.cancel(principal, run_id)
         async with sessions.begin() as session:
             row = await session.get(Investigation, run_id)
             assert row is not None
@@ -86,7 +89,7 @@ async def test_commands_reload_state_after_incident_lock(
         row = await original_get(repo, investigation_id, lock=lock)
         if asyncio.current_task() is operation and not lock:
             reads += 1
-            # Первое чтение определяет проект в отдельной сессии, второе
+            # Первое чтение определяет проект в отдельной транзакции, второе
             # загружает ORM-объект внутри транзакции команды.
             if reads == 2:
                 read.set()
@@ -137,9 +140,11 @@ async def test_commands_reload_state_after_incident_lock(
                     claim = await DispatchRepository(session).claim_start()
                     assert claim is not None and claim.investigation_id == run_id
             else:
-                ack = await callback_service(sessions).result(
-                    AIResultIn.model_validate(result_payload(incident_id, run_id)).to_dto()
-                )
+                async with sessions() as uow_session:
+                    uow = UnitOfWork(uow_session)
+                    ack = await callback_service(uow).result(
+                        AIResultIn.model_validate(result_payload(incident_id, run_id)).to_dto()
+                    )
                 assert ack.accepted
             resume.set()
             result = await operation
