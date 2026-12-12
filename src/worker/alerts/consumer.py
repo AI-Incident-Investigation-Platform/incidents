@@ -17,11 +17,11 @@ from aio_pika.abc import AbstractChannel, AbstractQueue
 from dishka import AsyncContainer
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.core.config import cfg
 from src.worker.alerts.rules import parse_alert
 from src.worker.alerts.service import AlertCommand, AlertWorker
 
 ALERTS_QUEUE = "incidents.alerts"
-ALERT_MAX_AGE_MS = 15 * 60 * 1000
 
 
 async def handle_alert_command(worker: AlertWorker, message: MessageV1, attempt: int) -> None:
@@ -51,9 +51,9 @@ async def start_alert_consumer(
     spec = QueueSpec(
         name=ALERTS_QUEUE,
         bindings=[Binding(commands_exchange("incidents"), "direct", "alert.received")],
-        max_length=1000,
-        max_bytes=16 * 1024 * 1024,
-        prefetch=8,
+        max_length=cfg.alert_queue.max_messages,
+        max_bytes=cfg.alert_queue.max_bytes,
+        prefetch=cfg.alert_queue.prefetch,
         transient=(TransientError, SQLAlchemyError),
     )
     consumer = Consumer(channel, spec, handle)
@@ -81,7 +81,7 @@ async def start_alert_consumer(
             "x-queue-type": "quorum",
             "x-max-length": spec.max_length,
             "x-max-length-bytes": spec.max_bytes,
-            "x-message-ttl": ALERT_MAX_AGE_MS,
+            "x-message-ttl": cfg.alert_queue.message_ttl_ms,
             "x-overflow": "reject-publish",
             "x-dead-letter-exchange": "",
             "x-dead-letter-routing-key": f"{ALERTS_QUEUE}.dead",

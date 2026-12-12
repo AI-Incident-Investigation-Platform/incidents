@@ -4,6 +4,8 @@ from uuid import UUID
 
 import httpx
 
+from src.core.config import cfg
+
 
 class AiBusy(Exception):
     def __init__(self, retry_after: int = 5) -> None:
@@ -44,7 +46,7 @@ class HttpAiClient:
                     "Authorization": f"Bearer {await self._token('start')}",
                     "Idempotency-Key": str(request["investigation_id"]),
                 },
-                timeout=5.0,
+                timeout=cfg.ai_backend.timeout,
             )
         except httpx.HTTPError as exc:
             raise AiUncertain from exc
@@ -71,7 +73,7 @@ class HttpAiClient:
             response = await self._client.get(
                 f"{self._url}/internal/v1/investigations/{investigation_id}",
                 headers={"Authorization": f"Bearer {await self._token('readback')}"},
-                timeout=5.0,
+                timeout=cfg.ai_backend.timeout,
             )
         except httpx.HTTPError as exc:
             raise AiUncertain from exc
@@ -92,7 +94,7 @@ class HttpAiClient:
             response = await self._client.post(
                 f"{self._url}/internal/v1/investigations/{investigation_id}/cancel",
                 headers={"Authorization": f"Bearer {await self._token('cancel')}"},
-                timeout=5.0,
+                timeout=cfg.ai_backend.timeout,
             )
         except httpx.HTTPError as exc:
             raise AiUncertain from exc
@@ -104,7 +106,7 @@ class HttpAiClient:
             response = await self._client.get(
                 f"{self._url}/internal/v1/investigations/{investigation_id}/result",
                 headers={"Authorization": f"Bearer {await self._token('readback')}"},
-                timeout=5.0,
+                timeout=cfg.ai_backend.timeout,
             )
             if response.status_code in {404, 409}:
                 return None

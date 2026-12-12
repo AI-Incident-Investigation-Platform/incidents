@@ -6,6 +6,8 @@ import httpx
 from aiip_kit.errors import DependencyUnavailableError
 from pydantic import AwareDatetime, BaseModel, ValidationError
 
+from src.core.config import cfg
+
 
 class DeploymentReceiptStatus(BaseModel):
     """Статус квитанции выкатки во внутреннем контуре `projects`."""
@@ -45,7 +47,7 @@ class HttpProjectReceipts:
             response = await self._client.get(
                 f"{self._url}/internal/v1/ingest/receipts/{receipt_id}",
                 headers={"Authorization": f"Bearer {await self._token()}"},
-                timeout=2.0,
+                timeout=cfg.projects.timeout,
             )
             if response.status_code == 404:
                 return None

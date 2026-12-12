@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from src.core.ai.callbacks import CallbackService
 from src.core.ai.client import AiBusy, AiClient, AiUncertain
 from src.core.ai.schemas import AIResultIn
+from src.core.config import cfg
 from src.core.db.dto.dispatch import DispatchClaim, ResultClaim
 from src.core.db.models import Incident, Investigation
 from src.core.db.uow import UnitOfWork
@@ -161,4 +162,4 @@ async def run_dispatch(container: AsyncContainer, stop: asyncio.Event) -> None:
             worked = False
         if not worked:
             with suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=1.0)
+                await asyncio.wait_for(stop.wait(), timeout=cfg.service.dispatch_poll_interval)

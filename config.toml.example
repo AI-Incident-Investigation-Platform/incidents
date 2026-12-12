@@ -1,4 +1,6 @@
 [service]
+http_timeout = 2.0
+dispatch_poll_interval = 1.0
 port = 8006
 worker_shutdown_seconds = 5
 worker_cancel_seconds = 5
@@ -8,14 +10,26 @@ client_id = "incidents"
 client_secret = "выдаёт make client name=incidents в auth"
 
 [projects]
+timeout = 2.0
 url = "http://projects.apps:8003"
 
 [ai_backend]
 url = "http://ai-backend.apps:8000"
+timeout = 5.0
 
 [database]
+pool_size = 3
+max_overflow = 0
+pool_timeout = 0.5
 postgres_host = "postgres"
 postgres_port = 5432
 postgres_db = "incidents"
 postgres_username = "incidents"
 postgres_password = "change-me"
+
+[alert_queue]
+prefetch = 8
+# Изменение лимитов или TTL требует согласованного переобъявления очереди incidents.alerts.
+max_messages = 1000
+max_bytes = 16777216
+message_ttl_ms = 900000

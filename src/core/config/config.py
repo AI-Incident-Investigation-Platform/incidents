@@ -29,6 +29,8 @@ class Service(BaseModel):
     allowed_origins: tuple[str, ...] = ("http://localhost", "https://localhost")
     worker_shutdown_seconds: float = Field(default=5, gt=0)
     worker_cancel_seconds: float = Field(default=5, gt=0)
+    dispatch_poll_interval: float = Field(default=1, gt=0)
+    http_timeout: float = Field(default=2, gt=0)
 
 
 class Database(BaseModel):
@@ -37,6 +39,9 @@ class Database(BaseModel):
     postgres_db: str = "incidents"
     postgres_username: str = ""
     postgres_password: str = ""
+    pool_size: int = Field(default=3, ge=1)
+    max_overflow: int = Field(default=0, ge=0)
+    pool_timeout: float = Field(default=0.5, gt=0)
 
     @property
     def async_database_url(self) -> str:
@@ -68,12 +73,21 @@ class Auth(BaseModel):
     client_secret: str = ""
 
 
+class AlertQueue(BaseModel):
+    prefetch: int = Field(default=8, ge=1)
+    max_messages: int = Field(default=1000, ge=1)
+    max_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
+    message_ttl_ms: int = Field(default=15 * 60 * 1000, ge=1)
+
+
 class Projects(BaseModel):
     url: str = "http://projects.apps:8003"
+    timeout: float = Field(default=2, gt=0)
 
 
 class AiBackend(BaseModel):
     url: str = "http://ai-backend.apps:8000"
+    timeout: float = 5.0
 
 
 class Config(BaseSettings):
@@ -89,6 +103,7 @@ class Config(BaseSettings):
     rabbitmq: Rabbitmq = Rabbitmq()
     auth: Auth = Auth()
     projects: Projects = Projects()
+    alert_queue: AlertQueue = AlertQueue()
     ai_backend: AiBackend = AiBackend()
 
     def check_required(self) -> None:

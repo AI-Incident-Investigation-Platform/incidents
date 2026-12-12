@@ -67,12 +67,15 @@ class IncidentsProvider(Provider):
     async def resources(self) -> AsyncIterator[Resources]:
         async with AsyncExitStack() as cleanup:
             engine = create_async_engine(
-                cfg.database.async_database_url, pool_size=3, max_overflow=0, pool_timeout=0.5
+                cfg.database.async_database_url,
+                pool_size=cfg.database.pool_size,
+                max_overflow=cfg.database.max_overflow,
+                pool_timeout=cfg.database.pool_timeout,
             )
             cleanup.push_async_callback(engine.dispose)
             redis = Redis.from_url(cfg.cache.url, decode_responses=True)
             cleanup.push_async_callback(redis.aclose)
-            http = httpx.AsyncClient(timeout=2.0)
+            http = httpx.AsyncClient(timeout=cfg.service.http_timeout)
             cleanup.push_async_callback(http.aclose)
             publisher = AmqpPublisher(cfg.rabbitmq.url)
             cleanup.push_async_callback(publisher.close)

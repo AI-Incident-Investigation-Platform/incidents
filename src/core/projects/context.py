@@ -7,6 +7,7 @@ import httpx
 from aiip_kit.errors import DependencyUnavailableError
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
+from src.core.config import cfg
 from src.core.projects.context_dto import ContextDeploymentDTO, ContextServiceDTO
 
 
@@ -68,7 +69,7 @@ class HttpProjectContextSource:
                     "to": end.isoformat(),
                 },
                 headers={"Authorization": f"Bearer {await self._token()}"},
-                timeout=2.0,
+                timeout=cfg.projects.timeout,
             )
             response.raise_for_status()
             context = ProjectContext.model_validate(response.json())
