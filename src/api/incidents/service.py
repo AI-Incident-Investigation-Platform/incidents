@@ -25,6 +25,7 @@ from src.api.incidents.dto import (
     TimelineEntryDTO,
 )
 from src.api.incidents.rules import resolve_status, validate_patch
+from src.api.incidents.utils import encode_cursor, read_cursor
 from src.core.db.dto.incident import IncidentDetailsDTO
 from src.core.db.dto.timeline_entry import TimelineMilestoneDTO
 from src.core.db.enums import TimelineMilestone
@@ -44,11 +45,6 @@ _incident_snapshot = TypeAdapter(IncidentDetailsDTO)
 _review_snapshot = TypeAdapter(ReviewDTO)
 
 
-def _cursor(incident: Incident) -> str:
-    data = [incident.detected_at.isoformat(), str(incident.id)]
-    return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
-
-
 def _severity_cursor(incident: Incident) -> str:
     rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}[incident.severity]
     data = [rank, incident.detected_at.isoformat(), str(incident.id)]
@@ -66,22 +62,6 @@ def _read_severity_cursor(value: str | None) -> tuple[int, datetime, UUID] | Non
         return rank, datetime.fromisoformat(timestamp), UUID(incident_id)
     except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
         raise InvalidRequestError("Неверный cursor") from exc
-
-
-def _read_cursor(value: str | None) -> tuple[datetime, UUID] | None:
-    if value is None:
-        return None
-    try:
-        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-        timestamp, incident_id = json.loads(raw)
-        return datetime.fromisoformat(timestamp), UUID(incident_id)
-    except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
-        raise InvalidRequestError("Неверный cursor") from exc
-
-
-def _timeline_cursor(entry: TimelineEntryDTO) -> str:
-    data = [entry.occurred_at.isoformat(), str(entry.id)]
-    return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
 
 
 class IncidentService:
@@ -243,7 +223,7 @@ class IncidentService:
         incidents = await self.uow.incidents.list_incidents(
             project_id,
             limit=limit + 1,
-            before=_read_cursor(cursor) if sort != "severity" else None,
+            before=read_cursor(cursor) if sort != "severity" else None,
             status=status,
             environment_id=environment_id,
             service_id=service_id,
@@ -260,7 +240,11 @@ class IncidentService:
         return PageDTO(
             items=[await self.uow.incidents.details(incident) for incident in incidents],
             next_cursor=(
-                (_severity_cursor(incidents[-1]) if sort == "severity" else _cursor(incidents[-1]))
+                (
+                    _severity_cursor(incidents[-1])
+                    if sort == "severity"
+                    else encode_cursor(incidents[-1].detected_at, incidents[-1].id)
+                )
                 if has_more
                 else None
             ),
@@ -440,20 +424,18 @@ class IncidentService:
         if incident is None:
             raise IncidentNotFound
         if grant.has("report.read"):
-            rows = await self.uow.timeline.for_incident(
-                incident_id, limit + 1, _read_cursor(cursor)
-            )
+            rows = await self.uow.timeline.for_incident(incident_id, limit + 1, read_cursor(cursor))
             has_more = len(rows) > limit
             items = [TimelineEntryDTO.from_orm(item) for item in rows[:limit]]
         else:
             milestones = await self.uow.timeline.milestones(
-                incident_id, limit + 1, _read_cursor(cursor)
+                incident_id, limit + 1, read_cursor(cursor)
             )
             has_more = len(milestones) > limit
             items = [self._milestone_view(item) for item in milestones[:limit]]
         return PageDTO(
             items=items,
-            next_cursor=_timeline_cursor(items[-1]) if has_more else None,
+            next_cursor=encode_cursor(items[-1].occurred_at, items[-1].id) if has_more else None,
         )
 
     @staticmethod
@@ -574,11 +556,10 @@ class IncidentService:
         incident = await self.uow.incidents.get(incident_id)
         if incident is None:
             raise IncidentNotFound
-        rows = await self.uow.reviews.for_incident(incident_id, limit + 1, _read_cursor(cursor))
+        rows = await self.uow.reviews.for_incident(incident_id, limit + 1, read_cursor(cursor))
         has_more = len(rows) > limit
         items = [ReviewDTO.from_orm(item) for item in rows[:limit]]
         next_cursor = None
         if has_more:
-            data = [items[-1].created_at.isoformat(), str(items[-1].id)]
-            next_cursor = base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+            next_cursor = encode_cursor(items[-1].created_at, items[-1].id)
         return PageDTO(items=items, next_cursor=next_cursor)
