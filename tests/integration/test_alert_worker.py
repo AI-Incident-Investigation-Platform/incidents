@@ -1,4 +1,6 @@
+import asyncio
 import os
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from urllib.parse import urlparse
@@ -8,16 +10,21 @@ import pytest
 from aiip_kit.access.checker import FakeAccessChecker
 from aiip_kit.access.model import Principal
 from aiip_kit.messaging.message import MessageV1
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.api.reports.service import ReportService
 from src.core.db.models import (
+    Alert,
     CorrelationSlot,
     Incident,
+    IncidentService,
     IngestReceipt,
     Investigation,
     ProjectConfig,
+    QuotaCounter,
+    TimelineEntry,
+    outbox,
 )
 from src.core.db.uow import UnitOfWork
 from src.worker.alerts.consumer import handle_alert_command
@@ -57,6 +64,54 @@ def _alert_command(
         },
         project_id=project_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-ALT-011")
+async def test_concurrent_deliveries_share_quota_and_creation_events() -> None:
+    engine = create_async_engine(os.environ["AIIP_TEST_DATABASE_URL"])
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    project, environment, token, service = (uuid7() for _ in range(4))
+    now = datetime.now(UTC)
+
+    def command(event: str) -> MessageV1:
+        message = _alert_command(project, environment, token, uuid7(), event, now)
+        message.data["payload"]["service_ids"] = [str(service)]
+        return message
+
+    try:
+        async with sessions.begin() as session:
+            session.add(
+                ProjectConfig(project_id=project, version=1, snapshot={"alert_daily_limit": 2})
+            )
+
+        first = command("same")
+        replay = first.model_copy(update={"message_id": uuid7()})
+        await asyncio.gather(
+            *(handle_alert(sessions, msg, 1) for msg in (first, replay, command("same")))
+        )
+        await asyncio.gather(*(handle_alert(sessions, command(str(i)), 1) for i in range(3)))
+
+        async with sessions() as session:
+            receipts = list(await session.scalars(select(IngestReceipt)))
+            assert Counter((r.status, r.reason) for r in receipts) == {
+                ("accepted", None): 2,
+                ("duplicate", None): 1,
+                ("rejected", "daily_quota_exceeded"): 2,
+            }
+            incident = (await session.scalars(select(Incident))).one()
+            assert incident.display_number == 1
+            linked = [r for r in receipts if r.status != "rejected"]
+            assert {r.incident_id for r in linked} == {incident.id}
+            alerts = list(await session.scalars(select(Alert)))
+            assert len(alerts) == 2
+            assert {r.resource_id for r in linked} == {a.id for a in alerts}
+            assert (await session.scalars(select(QuotaCounter.used))).one() == 2
+            assert (await session.scalars(select(IncidentService.service_id))).one() == service
+            assert (await session.scalars(select(TimelineEntry.incident_id))).one() == incident.id
+            assert await session.scalar(select(func.count()).select_from(outbox)) == 2
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

@@ -53,9 +53,12 @@ class AlertWorker:
         now = datetime.now(UTC)
         if not await self.uow.accept_message("alert.received", message):
             return
-        if not await self.uow.tombstones.active_locked(project_id):
+        await self.uow.tombstones.lock_project(project_id)
+        deleted, receipt, existing = await self.uow.alerts.delivery_state(
+            project_id, receipt_id, alert.source, alert.source_event_id
+        )
+        if deleted:
             return
-        receipt = await self.uow.receipts.get(receipt_id)
         if receipt is not None:
             if receipt.project_id != project_id:
                 return
@@ -77,7 +80,20 @@ class AlertWorker:
                 status="queued",
                 received_at=received_at,
             )
-            self.uow.receipts.add(receipt)
+        await self._record(command, message, receipt, existing, now)
+        self.uow.receipts.add(receipt)
+
+    async def _record(
+        self,
+        command: AlertCommand,
+        message: MessageV1,
+        receipt: IngestReceipt,
+        existing: Alert | None,
+        now: datetime,
+    ) -> None:
+        project_id = command.project_id
+        alert = command.alert
+        received_at = command.received_at
         if message.expires_at and now > message.expires_at:
             self._reject(receipt, "expired", now)
             return
@@ -85,7 +101,6 @@ class AlertWorker:
             self._reject(receipt, "expired", now)
             return
         digest = payload_hash(alert)
-        existing = await self.uow.alerts.alert(project_id, alert.source, alert.source_event_id)
         if existing is not None:
             receipt.status = "duplicate" if existing.payload_hash == digest else "rejected"
             receipt.reason = None if existing.payload_hash == digest else "incompatible_duplicate"
@@ -129,8 +144,7 @@ class AlertWorker:
                 detected_at=alert.started_at,
                 version=1,
             )
-            await self.uow.incidents.add_and_flush(incident)
-            await self.uow.incidents.replace_services(incident.id, alert.service_ids)
+            await self.uow.incidents.add_with_services(incident, alert.service_ids)
             self.uow.timeline.add_entry(
                 incident.id, "incident.created", "Инцидент создан", "Алерт получен"
             )
@@ -187,9 +201,10 @@ class AlertWorker:
                 Destination.live("incidents", live_project(incident.project_id)),
             )
         item = Alert(
+            id=uuid7(),
             project_id=project_id,
             environment_id=alert.environment_id,
-            token_id=token_id,
+            token_id=command.token_id,
             source=alert.source,
             source_event_id=alert.source_event_id,
             payload_hash=digest,
@@ -199,7 +214,6 @@ class AlertWorker:
             received_at=received_at,
         )
         self.uow.alerts.add(item)
-        await self.uow.flush()
         receipt.status = "accepted"
         receipt.resource_id = item.id
         receipt.incident_id = incident_id

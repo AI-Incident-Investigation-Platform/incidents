@@ -155,6 +155,12 @@ layer = "integration"
 domain = "alerts"
 
 [[scenario]]
+id = "INC-ALT-011"
+title = "Конкурентные повторы не расходуют квоту и не дублируют события создания инцидента"
+layer = "integration"
+domain = "alerts"
+
+[[scenario]]
 id = "INC-ALT-010"
 title = "Правило выбирается по приоритету и контролирует корреляцию и автостарт"
 layer = "unit"

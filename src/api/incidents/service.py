@@ -169,8 +169,7 @@ class IncidentService:
             detected_at=body.detected_at,
             version=1,
         )
-        await self.uow.incidents.add_and_flush(incident)
-        await self.uow.incidents.replace_services(incident.id, body.service_ids)
+        await self.uow.incidents.add_with_services(incident, body.service_ids)
         self.uow.timeline.add_entry(
             incident.id, "incident.created", "Инцидент создан", "Ручное создание"
         )

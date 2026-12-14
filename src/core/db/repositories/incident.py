@@ -12,23 +12,30 @@ from src.core.db.models import (
     Investigation,
 )
 from src.core.db.repositories.base import BaseRepository
-from src.core.db.repositories.project_tombstone import ProjectTombstoneRepository
 
 
 class IncidentRepository(BaseRepository[Incident]):
     model = Incident
 
     async def next_display_number(self, project_id: UUID) -> int:
-        # Serialize number allocation for one project, including the first incident.
-        await ProjectTombstoneRepository(self.session).lock_project(project_id)
+        """Caller holds the project transaction lock through insertion, even for #1."""
         value = await self.session.scalar(
             select(func.max(Incident.display_number)).where(Incident.project_id == project_id)
         )
         return int(value or 0) + 1
 
-    async def add_and_flush(self, incident: Incident) -> None:
+    async def add_with_services(self, incident: Incident, service_ids: list[UUID]) -> None:
         self.add(incident)
         await self.session.flush()
+        for service_id in service_ids:
+            self._add_service(incident.id, service_id)
+
+    def _add_service(self, incident_id: UUID, service_id: UUID) -> None:
+        self.session.add(
+            IncidentService(
+                incident_id=incident_id, service_id=service_id, name_snapshot=str(service_id)
+            )
+        )
 
     async def get(self, incident_id: UUID, *, lock: bool = False) -> Incident | None:
         statement: Select[tuple[Incident]] = select(Incident).where(Incident.id == incident_id)
@@ -55,13 +62,7 @@ class IncidentRepository(BaseRepository[Incident]):
                 await self.session.delete(item)
         for service_id in ids:
             if service_id not in existing:
-                self.session.add(
-                    IncidentService(
-                        incident_id=incident_id,
-                        service_id=service_id,
-                        name_snapshot=str(service_id),
-                    )
-                )
+                self._add_service(incident_id, service_id)
 
     async def active_investigation(self, incident_id: UUID) -> bool:
         value = await self.session.scalar(
