@@ -11,6 +11,12 @@ layer = "unit"
 domain = "auth"
 
 [[scenario]]
+id = "INC-DB-005"
+title = "При одинаковом времени курсор инцидентов и расследований продолжает страницу по UUID"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
 id = "INC-DB-001"
 title = "Схема содержит все таблицы владельца инцидентов"
 layer = "unit"

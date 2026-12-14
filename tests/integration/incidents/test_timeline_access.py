@@ -30,6 +30,51 @@ async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-DB-005")
+async def test_project_page_ties(sessions: async_sessionmaker[AsyncSession]) -> None:
+    project, env = uuid7(), uuid7()
+    now = datetime.now(UTC)
+    ids = sorted(uuid7() for _ in range(3))
+    runs = sorted(uuid7() for _ in range(3))
+    async with sessions() as session:
+        uow = UnitOfWork(session)
+        for number, item_id in enumerate(ids, 1):
+            session.add(
+                Incident(
+                    id=item_id,
+                    project_id=project,
+                    environment_id=env,
+                    display_number=number,
+                    title="Cursor",
+                    severity="high",
+                    source="manual",
+                    detected_at=now,
+                )
+            )
+        await session.flush()
+        for run_id, item_id in zip(runs, ids, strict=True):
+            session.add(
+                Investigation(
+                    id=run_id,
+                    project_id=project,
+                    incident_id=item_id,
+                    attempt=1,
+                    status="completed",
+                    snapshot={},
+                    created_at=now,
+                )
+            )
+        await session.flush()
+        for ascending, expected in ((True, ids[2]), (False, ids[0])):
+            page = await uow.incidents.list_incidents(
+                project, limit=2, ascending=ascending, before=(now, ids[1])
+            )
+            assert [item.id for item in page] == [expected]
+        history = await uow.investigations.list_for_project(project, limit=2, before=(now, runs[1]))
+        assert [run.id for run in history] == runs[:1]
+
+
 async def seed_timeline(
     sessions: async_sessionmaker[AsyncSession], project_id: UUID
 ) -> tuple[UUID, UUID]:

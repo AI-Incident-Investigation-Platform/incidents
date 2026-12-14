@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 
 from src.core.db.models import Investigation
 from src.core.db.repositories.base import BaseRepository
@@ -37,10 +37,7 @@ class InvestigationRepository(BaseRepository[Investigation]):
         if status is not None:
             statement = statement.where(Investigation.status == status)
         if before is not None:
-            statement = statement.where(
-                (Investigation.created_at < before[0])
-                | ((Investigation.created_at == before[0]) & (Investigation.id < before[1]))
-            )
+            statement = statement.where(tuple_(Investigation.created_at, Investigation.id) < before)
         return list(
             await self.session.scalars(
                 statement.order_by(Investigation.created_at.desc(), Investigation.id.desc()).limit(

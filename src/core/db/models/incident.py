@@ -27,5 +27,6 @@ class Incident(Base):
 
     __table_args__ = (
         UniqueConstraint("project_id", "display_number"),
+        Index("ix_incidents_project_detected", "project_id", "detected_at", "id"),
         Index("ix_incidents_project_status_detected", "project_id", "status", "detected_at", "id"),
     )

@@ -2,7 +2,7 @@ from dataclasses import asdict
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import Select, case, func, select
+from sqlalchemy import Select, case, func, select, tuple_
 
 from src.core.db.dto.incident import IncidentCounts, IncidentDetailsDTO, IncidentDTO
 from src.core.db.models import (
@@ -193,16 +193,8 @@ class IncidentRepository(BaseRepository[Incident]):
             ).limit(limit)
             return list(await self.session.scalars(statement))
         if before:
-            if ascending:
-                statement = statement.where(
-                    (Incident.detected_at > before[0])
-                    | ((Incident.detected_at == before[0]) & (Incident.id > before[1]))
-                )
-            else:
-                statement = statement.where(
-                    (Incident.detected_at < before[0])
-                    | ((Incident.detected_at == before[0]) & (Incident.id < before[1]))
-                )
+            key = tuple_(Incident.detected_at, Incident.id)
+            statement = statement.where(key > before if ascending else key < before)
         order = (
             (Incident.detected_at.asc(), Incident.id.asc())
             if ascending

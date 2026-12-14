@@ -36,6 +36,7 @@ class Investigation(Base):
     parent_investigation_id: Mapped[UUID | None] = mapped_column(ForeignKey("investigations.id"))
 
     __table_args__ = (
+        Index("ix_investigations_project_created", "project_id", "created_at", "id"),
         UniqueConstraint("incident_id", "attempt"),
         CheckConstraint("attempt >= 1", name="attempt_positive"),
         CheckConstraint("current_step >= 0", name="current_step_nonnegative"),
