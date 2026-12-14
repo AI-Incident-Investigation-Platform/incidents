@@ -1,9 +1,12 @@
+from time import perf_counter
 from uuid import uuid4
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from src.core.metrics import HTTP_ACTIVE, HTTP_DURATION, HTTP_REQUESTS
 
 REQUEST_ID_HEADER = "x-request-id"
 
@@ -62,6 +65,39 @@ class RequestIdMiddleware:
             await send(message)
 
         await self._app(scope, receive, send_wrapper)
+
+
+class MetricsMiddleware:
+    """Учитывает запросы по шаблону маршрута без параметров пользователя."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] in {"/health", "/ready", "/metrics"}:
+            await self._app(scope, receive, send)
+            return
+        method = scope["method"]
+        if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"}:
+            method = "OTHER"
+        active = HTTP_ACTIVE.labels(method)
+        status = 500
+        started = perf_counter()
+
+        async def observe(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        active.inc()
+        try:
+            await self._app(scope, receive, observe)
+        finally:
+            active.dec()
+            path = getattr(scope.get("route"), "path", None) or "unmatched"
+            HTTP_REQUESTS.labels(method, path, str(status)).inc()
+            HTTP_DURATION.labels(method, path).observe(perf_counter() - started)
 
 
 class OriginMiddleware:

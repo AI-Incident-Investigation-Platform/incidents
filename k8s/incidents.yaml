@@ -13,6 +13,10 @@ spec:
   template:
     metadata:
       labels: {app: incidents}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8006"
+        prometheus.io/path: /metrics
     spec:
       terminationGracePeriodSeconds: 30
       securityContext:

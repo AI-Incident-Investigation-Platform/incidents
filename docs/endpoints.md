@@ -4,12 +4,17 @@
 сверять с OpenAPI запущенного приложения (`/openapi.json`); продуктовый
 целевой контракт описан в `backend/services/incidents.md`.
 
+## Служебные метрики
+
+`GET /metrics` отдаёт метрики Prometheus для Alloy по внутреннему порту
+8006 без пользовательской сессии. В Ingress этот маршрут не опубликован.
+
 ## Публичные маршруты
 
 | Метод | Путь | Назначение |
 |---|---|---|
 | POST | `/api/v1/incidents` | Ручное создание; проверяет принадлежность окружения и сервисов проекту |
-| GET | `/api/v1/incidents` | Список |
+| GET | `/api/v1/incidents` | Список, `project_id` обязателен |
 | GET | `/api/v1/overview` | Счётчики проекта. `project_id` обязателен, `environment_id`, `from` и `to` необязательны |
 | GET, PATCH | `/api/v1/incidents/{id}` | Карточка и правка; PATCH требует `If-Match`, при смене `service_ids` проверяет каталог projects |
 | PATCH | `/api/v1/incidents/{id}/status` | Resolve или Reopen; поддерживает `Idempotency-Key` |
@@ -17,7 +22,7 @@
 | GET | `/api/v1/incidents/{id}/alerts` | Алерты |
 | GET, POST | `/api/v1/incidents/{id}/reviews` | Список и добавление Review; POST поддерживает `Idempotency-Key` |
 | GET, POST | `/api/v1/incidents/{id}/investigations` | Попытки и Start |
-| GET | `/api/v1/investigations` | Список по проекту, статус и курсор |
+| GET | `/api/v1/investigations` | Обязателен `project_id`, статус и курсор необязательны |
 | GET | `/api/v1/investigations/{id}` | Одна попытка |
 | POST | `/api/v1/investigations/{id}/cancel` | Отмена |
 | POST | `/api/v1/investigations/{id}/retry` | Новая попытка |

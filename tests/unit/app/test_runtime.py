@@ -18,6 +18,28 @@ from src.core.lifecycle.workers import BackgroundWorkers
 from src.worker import project_events
 
 
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-RUN-011")
+async def test_http_metrics_use_route_templates(resources: SimpleNamespace) -> None:
+    async with ASGIClient(
+        transport=httpx.ASGITransport(app=runtime.app), base_url="http://test"
+    ) as client:
+        await client.get("/health")
+        for value in ("private-id-one", "private-id-two"):
+            await client.get(f"/api/v1/incidents/{value}")
+        assert (await client.get("/unknown/private-id-three")).status_code == 404
+        response = await client.get("/metrics")
+    assert response.status_code == 200
+    assert "private-id" not in response.text
+    assert 'path="/health"' not in response.text and 'path="/metrics"' not in response.text
+    assert 'path="unmatched",status="404"' in response.text
+    assert (
+        'http_request_duration_seconds_count{method="GET",path="/api/v1/incidents/{'
+        in response.text
+    )
+    assert 'http_requests_active{method="GET"} 0.0' in response.text
+
+
 @pytest.fixture
 def resources(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(

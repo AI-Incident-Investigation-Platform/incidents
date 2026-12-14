@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from src.api import internal_router, router
 from src.api.errors import register_error_handlers
 from src.api.health import router as health_router
-from src.api.middleware import OriginMiddleware, RequestIdMiddleware
+from src.api.middleware import MetricsMiddleware, OriginMiddleware, RequestIdMiddleware
 from src.core.config import cfg
 from src.core.di import IncidentsProvider, Resources
 from src.core.lifecycle.workers import BackgroundWorkers
@@ -55,6 +55,7 @@ app = FastAPI(title="AIIP incidents", lifespan=lifespan)
 app.state.workers_started = False
 setup_dishka(container, app)
 app.add_middleware(OriginMiddleware, allowed_origins=cfg.service.allowed_origins)
+app.add_middleware(MetricsMiddleware)
 app.add_middleware(RequestIdMiddleware)
 app.include_router(router)
 app.include_router(internal_router)

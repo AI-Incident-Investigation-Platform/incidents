@@ -505,3 +505,9 @@ id = "INC-ERR-003"
 title = "Ответ 500 сохраняет входящий или созданный X-Request-ID в заголовке и теле"
 layer = "unit"
 domain = "errors"
+
+[[scenario]]
+id = "INC-RUN-011"
+title = "HTTP-метрики объединяют запросы по шаблону без идентификаторов и служебных проб"
+layer = "unit"
+domain = "app"
