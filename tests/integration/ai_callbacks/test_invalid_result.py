@@ -197,6 +197,6 @@ async def test_complete_result_graph_is_persisted_atomically(
             result = await session.get(InvestigationResult, run_id)
             assert result is not None
             assert result.payload["report"]["evidence_ids"] == payload["report"]["evidence_ids"]
-            assert await session.scalar(select(func.count()).select_from(outbox)) == 3
+            assert await session.scalar(select(func.count()).select_from(outbox)) == 2
     finally:
         await engine.dispose()

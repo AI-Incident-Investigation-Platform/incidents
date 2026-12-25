@@ -51,7 +51,7 @@ async def test_start_retries_use_creation_snapshot_and_retry_gets_new_snapshot()
                 ),
                 "Bearer test",
             )
-            run = await investigations.start(principal, incident.id, None, "snapshot")
+            run = await investigations.start(principal, incident.id, "private note", "snapshot")
             # Меняется даже карточка до первой отправки: снимок принадлежит попытке.
             changed = await incidents.patch(
                 principal,
@@ -123,6 +123,8 @@ async def test_start_retries_use_creation_snapshot_and_retry_gets_new_snapshot()
                     old = await session.get(Investigation, run.id)
                     new = await session.get(Investigation, retried.id)
                     assert old is not None and new is not None
+                    assert old.context_note == new.context_note == "private note"
+                    assert "private note" not in json.dumps([sent, new.snapshot])
                     assert old.snapshot["start_request"] == sent[0]
                     payload = new.snapshot["start_request"]
                     assert payload["investigation_id"] == str(retried.id)
