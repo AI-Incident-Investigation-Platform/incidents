@@ -6,6 +6,7 @@ import pytest
 from aiip_kit.access.model import Principal
 from aiip_kit.errors import PermissionDeniedError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from src.api.auth import BrowserAuth
 from src.api.incidents.service import IncidentService
@@ -115,7 +116,7 @@ async def test_conflicts_and_validation_follow_the_same_envelope(
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-ERR-003")
 @pytest.mark.parametrize("incoming_id", [None, "client-request-42"])
-@pytest.mark.parametrize("exception_type", [RuntimeError, ValueError, SQLAlchemyError])
+@pytest.mark.parametrize("exception_type", [RuntimeError, ValueError, SQLAlchemyError, PoolTimeout])
 async def test_unexpected_error_keeps_request_id(
     incoming_id: str | None,
     exception_type: type[Exception],
@@ -137,7 +138,8 @@ async def test_unexpected_error_keeps_request_id(
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(f"/api/v1/incidents/{uuid4()}", headers=headers)
 
-    assert response.status_code == 500
+    busy = exception_type is PoolTimeout
+    assert response.status_code == (503 if busy else 500)
     request_id = response.headers["X-Request-ID"]
     assert response.headers.get_list("X-Request-ID") == [request_id]
     if incoming_id is None:
@@ -146,13 +148,14 @@ async def test_unexpected_error_keeps_request_id(
         assert request_id == incoming_id
     assert response.json() == {
         "error": {
-            "code": "internal_error",
-            "message": "Внутренняя ошибка",
+            "code": "dependency_unavailable" if busy else "internal_error",
+            "message": "База данных занята" if busy else "Внутренняя ошибка",
             "request_id": request_id,
         }
     }
     (error_log,) = caplog.records
     assert error_log.__dict__["request_id"] == request_id
-    if exception_type is SQLAlchemyError:
+    if issubclass(exception_type, SQLAlchemyError):
+        assert exception_type.__name__ in error_log.getMessage()
         assert error_log.__dict__["event"] == "http.database_error"
         assert "internal diagnostic" not in caplog.text
