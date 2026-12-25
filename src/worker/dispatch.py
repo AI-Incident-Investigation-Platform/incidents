@@ -1,23 +1,21 @@
 import asyncio
 import logging
-from contextlib import suppress
-from uuid import uuid7
 
 from aiip_kit.errors import ProjectNotFoundError
 from aiip_kit.messaging.message import Actor, MessageV1
 from aiip_kit.messaging.topology import Destination, live_project
+from aiip_kit.outbox.schedule import run_scheduled
 from dishka import AsyncContainer
 from pydantic import ValidationError
 
 from src.core.ai.callbacks import CallbackService
 from src.core.ai.client import AiBusy, AiClient, AiUncertain
 from src.core.ai.schemas import AIResultIn
-from src.core.config import cfg
 from src.core.db.dto.dispatch import DispatchClaim, ResultClaim
 from src.core.db.models import Incident, Investigation
 from src.core.db.uow import UnitOfWork
 from src.core.errors import CallbackConflict, IncidentNotFound, InvestigationNotFound
-from src.core.event_payloads import incident_payload
+from src.core.event_payloads import incident_payload, publish_local_terminal
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +108,7 @@ class DispatchWorker:
             actor=Actor(kind="service", id="incidents"),
         )
         await self.uow.enqueue(finished, Destination.event("incidents", "investigation.finished"))
+        await publish_local_terminal(self.uow, run, finished)
         changed = MessageV1.event(
             "incident.updated",
             "incidents",
@@ -125,9 +124,8 @@ class DispatchWorker:
             actor=Actor(kind="service", id="incidents"),
             causation_id=finished.message_id,
         )
-        await self.uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
         await self.uow.enqueue(
-            changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
+            changed,
             Destination.live("incidents", live_project(run.project_id)),
         )
 
@@ -151,15 +149,12 @@ class DispatchWorker:
         await self.uow.commit()
 
 
-async def run_dispatch(container: AsyncContainer, stop: asyncio.Event) -> None:
-    while not stop.is_set():
-        try:
-            async with container() as scope:
-                worker = await scope.get(DispatchWorker)
-                worked = await worker.run_once()
-        except Exception:
-            log.exception("Dispatch worker failed")
-            worked = False
-        if not worked:
-            with suppress(TimeoutError):
-                await asyncio.wait_for(stop.wait(), timeout=cfg.service.dispatch_poll_interval)
+async def run_dispatch(container: AsyncContainer, stop: asyncio.Event, wake: asyncio.Event) -> None:
+    async def process() -> float | None:
+        async with container() as scope:
+            worker = await scope.get(DispatchWorker)
+            if await worker.run_once():
+                return 0
+            return await worker.uow.dispatch.next_delay()
+
+    await run_scheduled(stop, wake, process)

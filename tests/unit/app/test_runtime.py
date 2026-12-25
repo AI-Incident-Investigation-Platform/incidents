@@ -65,7 +65,11 @@ def resources(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     alert = AsyncMock()
     consumer = SimpleNamespace(start=AsyncMock())
 
-    async def work(stop: asyncio.Event) -> None:
+    async def work(
+        stop: asyncio.Event, listen_dsn: str, *, channels: dict[str, asyncio.Event]
+    ) -> None:
+        assert listen_dsn == cfg.database.async_database_url
+        channels["dispatch"].set()
         await stop.wait()
 
     relay = SimpleNamespace(run=work)
@@ -75,7 +79,7 @@ def resources(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(di, "AmqpPublisher", lambda *args, **kwargs: publisher)
     monkeypatch.setattr(di, "OutboxRelay", lambda *args, **kwargs: relay)
 
-    async def run_dispatch(_container: object, stop: asyncio.Event) -> None:
+    async def run_dispatch(_container: object, stop: asyncio.Event, wake: asyncio.Event) -> None:
         await stop.wait()
 
     monkeypatch.setattr(runtime, "run_dispatch", run_dispatch)
@@ -198,7 +202,7 @@ async def test_runtime_readiness_tracks_startup_and_shutdown(resources: SimpleNa
 async def test_dead_worker_does_not_leave_runtime_ready(
     resources: SimpleNamespace, crash: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async def stop_early(stop: asyncio.Event) -> None:
+    async def stop_early(stop: asyncio.Event, listen_dsn: str, **kwargs: object) -> None:
         if crash:
             raise RuntimeError("Injected worker failure")
 
