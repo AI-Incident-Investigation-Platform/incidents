@@ -5,7 +5,7 @@ from uuid import UUID
 
 import httpx
 from aiip_kit.errors import DependencyUnavailableError
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter
 
 from src.core.config import cfg
 from src.core.projects.context_dto import ContextDeploymentDTO, ContextServiceDTO
@@ -40,6 +40,9 @@ class ProjectContext(BaseModel):
     deployments: list[ContextDeployment]
 
 
+_ALERT_SERVICES = TypeAdapter(list[ContextService] | None)
+
+
 class HttpProjectContextSource:
     def __init__(
         self,
@@ -50,6 +53,30 @@ class HttpProjectContextSource:
         self._client = client
         self._url = projects_url.rstrip("/")
         self._token = token
+
+    async def alert_services(
+        self,
+        project_id: UUID,
+        environment_id: UUID,
+        service_ids: list[UUID],
+        external_name: str | None,
+    ) -> list[ContextServiceDTO] | None:
+        try:
+            response = await self._client.post(
+                f"{self._url}/internal/v1/projects/{project_id}/alert-services",
+                json={
+                    "environment_id": str(environment_id),
+                    "service_ids": [str(key) for key in service_ids],
+                    "external_name": external_name,
+                },
+                headers={"Authorization": f"Bearer {await self._token()}"},
+                timeout=cfg.projects.timeout,
+            )
+            response.raise_for_status()
+            rows = _ALERT_SERVICES.validate_json(response.content)
+        except httpx.HTTPError, ValueError:
+            raise DependencyUnavailableError("projects") from None
+        return None if rows is None else [ContextServiceDTO(**row.model_dump()) for row in rows]
 
     async def fetch(
         self,

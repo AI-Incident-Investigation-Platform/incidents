@@ -3,12 +3,20 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from src.core.db.models import Review
+from src.core.db.models import Incident, Review
 from src.core.db.repositories.base import BaseRepository
 
 
 class ReviewRepository(BaseRepository[Review]):
     model = Review
+
+    async def exists_in_project(self, project_id: UUID, review_id: UUID) -> bool:
+        statement = (
+            select(Review.id)
+            .join(Incident, Incident.id == Review.incident_id)
+            .where(Review.id == review_id, Incident.project_id == project_id)
+        )
+        return await self.session.scalar(statement) is not None
 
     async def for_incident(
         self, incident_id: UUID, limit: int, before: tuple[datetime, UUID] | None = None

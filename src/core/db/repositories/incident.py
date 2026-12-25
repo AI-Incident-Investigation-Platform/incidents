@@ -24,17 +24,18 @@ class IncidentRepository(BaseRepository[Incident]):
         )
         return int(value or 0) + 1
 
-    async def add_with_services(self, incident: Incident, service_ids: list[UUID]) -> None:
+    async def add_with_services(
+        self, incident: Incident, names: dict[UUID, str]
+    ) -> IncidentDetailsDTO:
         self.add(incident)
         await self.session.flush()
-        for service_id in service_ids:
-            self._add_service(incident.id, service_id)
+        for service_id, name in names.items():
+            self._add_service(incident.id, service_id, name)
+        return IncidentDetailsDTO(**asdict(IncidentDTO.from_orm(incident)), service_ids=list(names))
 
-    def _add_service(self, incident_id: UUID, service_id: UUID) -> None:
+    def _add_service(self, incident_id: UUID, service_id: UUID, name: str) -> None:
         self.session.add(
-            IncidentService(
-                incident_id=incident_id, service_id=service_id, name_snapshot=str(service_id)
-            )
+            IncidentService(incident_id=incident_id, service_id=service_id, name_snapshot=name)
         )
 
     async def get(self, incident_id: UUID, *, lock: bool = False) -> Incident | None:
@@ -55,14 +56,14 @@ class IncidentRepository(BaseRepository[Incident]):
             service_ids=[item.service_id for item in await self.services(incident.id)],
         )
 
-    async def replace_services(self, incident_id: UUID, ids: list[UUID]) -> None:
+    async def replace_services(self, incident_id: UUID, names: dict[UUID, str]) -> None:
         existing = {item.service_id: item for item in await self.services(incident_id)}
         for service_id, item in existing.items():
-            if service_id not in ids:
+            if service_id not in names:
                 await self.session.delete(item)
-        for service_id in ids:
+        for service_id in names:
             if service_id not in existing:
-                self._add_service(incident_id, service_id)
+                self._add_service(incident_id, service_id, names[service_id])
 
     async def active_investigation(self, incident_id: UUID) -> bool:
         value = await self.session.scalar(
@@ -144,8 +145,14 @@ class IncidentRepository(BaseRepository[Incident]):
         ascending: bool = False,
         severity_sort: bool = False,
         severity_before: tuple[int, datetime, UUID] | None = None,
-    ) -> list[Incident]:
-        statement = select(Incident).where(Incident.project_id == project_id)
+    ) -> list[IncidentDetailsDTO]:
+        service_ids = (
+            select(func.array_agg(IncidentService.service_id))
+            .where(IncidentService.incident_id == Incident.id)
+            .correlate(Incident)
+            .scalar_subquery()
+        )
+        statement = select(Incident, service_ids).where(Incident.project_id == project_id)
         if status:
             statement = statement.where(Incident.status == status)
         if environment_id is not None:
@@ -192,14 +199,18 @@ class IncidentRepository(BaseRepository[Incident]):
             statement = statement.order_by(
                 rank.desc(), Incident.detected_at.desc(), Incident.id.desc()
             ).limit(limit)
-            return list(await self.session.scalars(statement))
-        if before:
-            key = tuple_(Incident.detected_at, Incident.id)
-            statement = statement.where(key > before if ascending else key < before)
-        order = (
-            (Incident.detected_at.asc(), Incident.id.asc())
-            if ascending
-            else (Incident.detected_at.desc(), Incident.id.desc())
-        )
-        statement = statement.order_by(*order).limit(limit)
-        return list(await self.session.scalars(statement))
+        else:
+            if before:
+                key = tuple_(Incident.detected_at, Incident.id)
+                statement = statement.where(key > before if ascending else key < before)
+            order = (
+                (Incident.detected_at.asc(), Incident.id.asc())
+                if ascending
+                else (Incident.detected_at.desc(), Incident.id.desc())
+            )
+            statement = statement.order_by(*order).limit(limit)
+        rows = await self.session.execute(statement)
+        return [
+            IncidentDetailsDTO(**asdict(IncidentDTO.from_orm(row)), service_ids=ids or [])
+            for row, ids in rows
+        ]

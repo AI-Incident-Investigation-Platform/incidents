@@ -3,7 +3,8 @@ from typing import Annotated, cast
 from uuid import UUID
 
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
-from fastapi import APIRouter, Cookie, Header, Query, status
+from fastapi import APIRouter, Cookie, Depends, Header, Query, Response, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime
 
 from src.api.auth import BrowserAuth, BrowserPrincipal
@@ -190,4 +191,29 @@ def _build_router() -> APIRouter:
     return router
 
 
+def _build_internal_router() -> APIRouter:
+    router = APIRouter(prefix="/internal/v1", tags=["incidents"], route_class=DishkaRoute)
+
+    @router.get(
+        "/projects/{project_id}/reviews/{review_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+        openapi_extra={"x-required-permissions": ["review.write"]},
+    )
+    async def require_review(
+        project_id: UUID,
+        review_id: UUID,
+        auth: FromDishka[BrowserAuth],
+        service: FromDishka[IncidentService],
+        bearer: Annotated[
+            HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))
+        ],
+    ) -> Response:
+        user = await auth.authenticate(bearer.credentials if bearer else None)
+        await service.require_review(user, project_id, review_id)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    return router
+
+
 router = _build_router()
+internal_router = _build_internal_router()

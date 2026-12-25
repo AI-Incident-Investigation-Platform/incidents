@@ -1,6 +1,5 @@
 [service]
 http_timeout = 2.0
-dispatch_poll_interval = 1.0
 port = 8006
 worker_shutdown_seconds = 5
 worker_cancel_seconds = 5

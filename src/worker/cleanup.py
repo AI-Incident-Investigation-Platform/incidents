@@ -15,6 +15,9 @@ class CleanupWorker:
             raise ValueError("Неизвестное событие")
         if message.lifecycle_version is None:
             raise ValueError("Нет версии жизненного цикла проекта")
+        participants = message.data.get("participants")
+        if isinstance(participants, list) and "incidents" not in participants:
+            return
         project_id = message.project_id
         stored_hash = await self.uow.processed_message_hash("project.deleting", message)
         if stored_hash is not None:

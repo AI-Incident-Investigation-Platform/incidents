@@ -91,6 +91,24 @@ def access_for(project_id: UUID) -> tuple[Principal, FakeAccessChecker]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.case(id="INC-REV-007")
+async def test_review_project(sessions: async_sessionmaker[AsyncSession]) -> None:
+    incident_id, run_id = await seed(sessions, status="completed", investigation=True)
+    async with sessions() as session:
+        incident = await session.get(Incident, incident_id)
+        assert incident is not None
+        project_id = incident.project_id
+        principal, access = access_for(project_id)
+        uow = UnitOfWork(session)
+        service = incident_service(uow, access, catalog=FakeCatalog())
+        body = CreateReviewDTO(investigation_id=run_id, decision="confirmed", comment="Ок")
+        review = await service.add_review(principal, incident_id, body)
+        assert await uow.reviews.exists_in_project(project_id, review.id)
+        assert not await uow.reviews.exists_in_project(uuid7(), review.id)
+        assert not await uow.reviews.exists_in_project(project_id, uuid7())
+
+
+@pytest.mark.asyncio
 @pytest.mark.case(id="INC-REV-003")
 async def test_repeated_review_with_same_key_returns_same_object(
     sessions: async_sessionmaker[AsyncSession],
@@ -300,3 +318,11 @@ async def test_local_cancel_of_pending_run_leaves_consistent_history(
             )
         ).all()
         assert [entry.event_type for entry in entries] == ["investigation.finished"]
+        events = await UnitOfWork(session).events.events(run_id, 0, 10)
+        assert [(row.sequence, row.kind) for row in events] == [(1, "investigation.canceled")]
+        messages = {body["type"]: body for body in await session.scalars(select(outbox.c.body))}
+        assert messages["investigation.event"]["data"] == events[0].payload
+        assert (
+            messages["incident.updated"]["causation_id"]
+            == messages["investigation.finished"]["message_id"]
+        )
