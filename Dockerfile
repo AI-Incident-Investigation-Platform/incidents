@@ -11,6 +11,7 @@ RUN uv sync --frozen --no-install-project --no-dev --no-editable
 FROM python:3.14.8-slim
 RUN useradd --uid 1000 --create-home app
 WORKDIR /app
+COPY pyproject.toml ./
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 COPY --chown=app:app src ./src
 COPY --chown=app:app alembic.ini ./alembic.ini
