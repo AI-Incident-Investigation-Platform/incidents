@@ -78,3 +78,8 @@ Ingress маршрутизирует только публичные пути `/
 
 Основной продуктовый контракт: [`backend/services/incidents.md`](../backend/services/incidents.md),
 топология сообщений: [`backend/messaging.md`](../backend/messaging.md).
+
+## Версия сервиса
+
+Версия сервиса берётся из `[project].version` в `pyproject.toml` при запуске.
+Тег релиза — `v` и эта версия. Версия маршрутов `/api/v1` от неё не зависит.

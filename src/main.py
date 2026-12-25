@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 
@@ -49,13 +50,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         workers.start("dispatch", run_dispatch(container, stop, dispatch))
         app.state.workers_started = True
+        logging.getLogger("uvicorn.error").info("AIIP incidents %s", cfg.service.version)
         try:
             yield
         finally:
             app.state.workers_started = False
 
 
-app = FastAPI(title="AIIP incidents", lifespan=lifespan)
+app = FastAPI(title="AIIP incidents", version=cfg.service.version, lifespan=lifespan)
 app.state.workers_started = False
 setup_dishka(container, app)
 app.add_middleware(OriginMiddleware, allowed_origins=cfg.service.allowed_origins)

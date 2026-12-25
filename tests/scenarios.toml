@@ -541,3 +541,9 @@ id = "INC-RUN-011"
 title = "HTTP-метрики объединяют запросы по шаблону без идентификаторов и служебных проб"
 layer = "unit"
 domain = "app"
+
+[[scenario]]
+id = "RELEASE-001"
+title = "Версия сервиса и OpenAPI совпадает с версией проекта в pyproject.toml"
+layer = "unit"
+domain = "architecture"
