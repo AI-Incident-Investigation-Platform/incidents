@@ -6,6 +6,10 @@
 
 ## Локальный запуск
 
+Рядом с `incidents` нужен `../aiip-kit`. Выполните `uv sync --locked`.
+`make build` передаёт библиотеку в Docker через BuildKit. До запуска dispatch
+примени миграцию `15746531148c`: она включает уведомления о работе для AI.
+
 Нужны Python 3.14, `uv`, PostgreSQL, RabbitMQ, Dragonfly и доступ к `auth`,
 `projects`, AI Backend. Конфиг — `config.toml`: `make config` собирает его из
 `config.toml.example` и выдачи `make -C infra service name=incidents`; впиши
