@@ -17,7 +17,7 @@ class IncidentCatalog(Protocol):
         environment_id: UUID,
         service_ids: list[UUID],
         authorization: str,
-    ) -> None: ...
+    ) -> dict[UUID, str]: ...
 
 
 class CatalogEnvironment(BaseModel):
@@ -34,6 +34,7 @@ class CatalogService(BaseModel):
     id: UUID
     project_id: UUID
     environment_id: UUID
+    name: str
 
 
 class ServicesPage(BaseModel):
@@ -55,7 +56,7 @@ class ProjectsCatalog:
         environment_id: UUID,
         service_ids: list[UUID],
         authorization: str,
-    ) -> None:
+    ) -> dict[UUID, str]:
         try:
             environments = await self._environment_ids(project_id, authorization)
             services = await self._services(project_id, authorization)
@@ -64,11 +65,13 @@ class ProjectsCatalog:
         if environment_id not in environments:
             raise InvalidRequestError("Окружение не принадлежит проекту")
         for service_id in dict.fromkeys(service_ids):
-            service_environment = services.get(service_id)
-            if service_environment is None:
+            service = services.get(service_id)
+            if service is None or service.project_id != project_id:
                 raise InvalidRequestError("Сервис не принадлежит проекту")
-            if service_environment != environment_id:
+            if service.environment_id != environment_id:
                 raise InvalidRequestError("Сервис принадлежит другому окружению")
+
+        return {key: services[key].name for key in service_ids}
 
     async def _environment_ids(self, project_id: UUID, authorization: str) -> set[UUID]:
         headers = {"Authorization": authorization}
@@ -87,9 +90,9 @@ class ProjectsCatalog:
                 return environments
             page += 1
 
-    async def _services(self, project_id: UUID, authorization: str) -> dict[UUID, UUID]:
+    async def _services(self, project_id: UUID, authorization: str) -> dict[UUID, CatalogService]:
         headers = {"Authorization": authorization}
-        services: dict[UUID, UUID] = {}
+        services: dict[UUID, CatalogService] = {}
         page = 1
         while True:
             response = await self._client.get(
@@ -100,7 +103,7 @@ class ProjectsCatalog:
             response.raise_for_status()
             parsed = ServicesPage.model_validate(response.json())
             for item in parsed.items:
-                services[item.id] = item.environment_id
+                services[item.id] = item
             if page >= parsed.pages:
                 return services
             page += 1

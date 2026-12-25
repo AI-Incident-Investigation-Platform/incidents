@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from src.api.incidents.dto import CreateIncidentDTO
 from src.api.investigations.service import InvestigationService
 from src.core.ai.client import FakeAiClient
+from src.core.ai.schemas import InvestigationEventIn
 from src.core.db.models import Incident, InvestigationResult, outbox
 from src.core.db.repositories.investigation import InvestigationRepository
 from src.core.db.uow import UnitOfWork
@@ -65,7 +66,10 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                 async with sessions() as uow_session:
                     uow = UnitOfWork(uow_session)
                     worker = DispatchWorker(uow, ai, callback_service(uow))
+                    assert await uow.dispatch.next_delay() == 0
                     assert await worker.run_once()
+                    retry = await uow.dispatch.next_delay()
+                    assert retry is not None and 0 < retry <= 5
                     async with sessions.begin() as session:
                         row = await InvestigationRepository(session).get(run.id)
                         assert row is not None and row.admission_state == "unknown"
@@ -96,6 +100,7 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                     }
                     assert await worker.run_once()
                     assert not await worker.run_once()
+                    assert await uow.dispatch.next_delay() is None
                 async with sessions() as session:
                     result = await session.get(InvestigationResult, run.id)
                     current = await session.get(Incident, incident.id)
@@ -196,7 +201,10 @@ async def test_cancel_after_lost_start_response_reaches_ai() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-AI-004")
-async def test_deadline_closes_attempt_and_releases_incident() -> None:
+@pytest.mark.parametrize(
+    "early_terminal", [None, "investigation.timed_out", "investigation.completed"]
+)
+async def test_deadline_closes_attempt_and_releases_incident(early_terminal: str | None) -> None:
     url = os.environ.get("AIIP_TEST_DATABASE_URL")
     if not url:
         pytest.skip("AIIP_TEST_DATABASE_URL is required")
@@ -232,6 +240,23 @@ async def test_deadline_closes_attempt_and_releases_incident() -> None:
                     uow = UnitOfWork(uow_session)
                     service = InvestigationService(uow, access)
                     run = await service.start(principal, incident.id, None, "timeout")
+                    callbacks = callback_service(uow)
+                    progress = InvestigationEventIn(
+                        schema_version="1.0",
+                        event_id=uuid7(),
+                        investigation_id=run.id,
+                        incident_id=incident.id,
+                        sequence=1,
+                        type="investigation.progress",
+                        occurred_at=datetime.now(UTC),
+                        data={},
+                    )
+                    await callbacks.event(progress.to_dto())
+                    if early_terminal:
+                        early = progress.model_copy(
+                            update={"event_id": uuid7(), "sequence": 2, "type": early_terminal}
+                        )
+                        await callbacks.event(early.to_dto())
                     async with sessions.begin() as session:
                         row = await InvestigationRepository(session).get(run.id)
                         assert row is not None
@@ -241,12 +266,32 @@ async def test_deadline_closes_attempt_and_releases_incident() -> None:
                     assert await worker.run_once()
                     assert not await worker.run_once()
                     assert ai.starts == []
+                    sequence = 3 if early_terminal == "investigation.completed" else 2
+                    late = progress.model_copy(update={"event_id": uuid7(), "sequence": sequence})
+                    assert not (await callbacks.event(late.to_dto())).accepted
                     async with sessions() as session:
                         row = await InvestigationRepository(session).get(run.id)
                         result = await session.get(InvestigationResult, run.id)
                         current = await session.get(Incident, incident.id)
                         assert row is not None and row.status == "timed_out"
                         assert result is not None and result.status == "timed_out"
+                        events = await UnitOfWork(session).events.events(run.id, 1, 10)
+                        assert [(e.payload["sequence"], e.kind) for e in events] == [
+                            (2, "investigation.timed_out")
+                        ]
+                        assert not await UnitOfWork(session).events.events(run.id, 2, 10)
+                        if early_terminal:
+                            assert await UnitOfWork(session).events.event_by_id(early.event_id)
+                        live = (
+                            await session.scalars(
+                                select(outbox.c.body).where(
+                                    outbox.c.body["type"].astext == "investigation.event",
+                                    outbox.c.body["data"]["type"].astext
+                                    == "investigation.timed_out",
+                                )
+                            )
+                        ).one()
+                        assert live["data"] == events[0].payload
                         assert current is not None and current.status == "open"
                         messages = (await session.execute(select(outbox.c.body))).scalars().all()
                         assert (

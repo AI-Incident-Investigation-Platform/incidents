@@ -65,6 +65,10 @@ async def test_project_cleanup_removes_rows_and_writes_ack() -> None:
                     project_id=project_id,
                     lifecycle_version=2,
                 )
+                other = command.model_copy(
+                    update={"data": {**command.data, "participants": ["content"]}}
+                )
+                await handle_cleanup(sessions, other, 1)
                 await handle_cleanup(sessions, command, 1)
                 await handle_cleanup(sessions, command, 2)
                 another_project = uuid7()

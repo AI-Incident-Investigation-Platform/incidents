@@ -2,7 +2,7 @@ import base64
 import binascii
 import json
 from datetime import UTC, datetime, timedelta
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from aiip_kit.access.checker import AccessChecker
 from aiip_kit.access.model import Principal, ProjectGrant
@@ -14,7 +14,7 @@ from src.api.investigations.dto import CancelAckDTO, InvestigationsPageDTO
 from src.api.investigations.rules import next_attempt, retry_allowed
 from src.core.ai.dto import InvestigationDetailsDTO, StartRequestDTO
 from src.core.ai.schemas import ExecutionBudget
-from src.core.db.models import Incident, Investigation
+from src.core.db.models import Incident, Investigation, InvestigationResult
 from src.core.db.uow import UnitOfWork
 from src.core.errors import (
     IdempotencyConflict,
@@ -23,7 +23,7 @@ from src.core.errors import (
     InvestigationConflict,
     InvestigationNotFound,
 )
-from src.core.event_payloads import incident_payload, investigation_details, investigation_payload
+from src.core.event_payloads import incident_payload, investigation_details, publish_local_terminal
 
 
 class InvestigationService:
@@ -47,33 +47,12 @@ class InvestigationService:
         await self.uow.rollback()
         return project_id
 
-    async def _event(
-        self,
-        run: Investigation,
-        incident: Incident,
-        grant: ProjectGrant,
-        actor_id: UUID,
-    ) -> None:
-        message = MessageV1.event(
-            "investigation.created",
-            "incidents",
-            {"investigation": investigation_payload(run, incident)},
-            aggregate_type="investigation",
-            aggregate_id=run.id,
-            aggregate_version=1,
-            project_id=run.project_id,
-            lifecycle_version=grant.lifecycle_version,
-            actor=Actor(kind="user", id=str(actor_id)),
-        )
-        await self.uow.enqueue(message, Destination.event("incidents", "investigation.created"))
-        await self._publish_incident_updated(incident, grant, actor_id, message.message_id)
-
     async def _publish_incident_updated(
         self,
         incident: Incident,
         grant: ProjectGrant,
         actor_id: UUID,
-        causation_id: UUID,
+        causation_id: UUID | None = None,
     ) -> None:
         changed = MessageV1.event(
             "incident.updated",
@@ -90,9 +69,8 @@ class InvestigationService:
             actor=Actor(kind="user", id=str(actor_id)),
             causation_id=causation_id,
         )
-        await self.uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
         await self.uow.enqueue(
-            changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
+            changed,
             Destination.live("incidents", live_project(incident.project_id)),
         )
 
@@ -158,7 +136,7 @@ class InvestigationService:
             f"Попытка {attempt}",
             investigation_id=run.id,
         )
-        await self._event(run, incident, grant, actor_id)
+        await self._publish_incident_updated(incident, grant, actor_id)
         return run
 
     async def start(
@@ -307,6 +285,12 @@ class InvestigationService:
                     finished,
                     Destination.event("incidents", "investigation.finished"),
                 )
+                self.uow.results.add(
+                    InvestigationResult(
+                        investigation_id=run.id, status=run.status, payload={"status": run.status}
+                    )
+                )
+                await publish_local_terminal(self.uow, run, finished)
                 await self._publish_incident_updated(
                     incident, grant, principal.user_id, finished.message_id
                 )

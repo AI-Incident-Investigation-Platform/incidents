@@ -35,15 +35,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         connection = await aio_pika.connect_robust(cfg.rabbitmq.url)
         cleanup.push_async_callback(connection.close)
-        channel = await connection.channel(publisher_confirms=True)
+        channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
         await start_alert_consumer(channel, container)
         await start_project_consumer(channel, container)
 
         cleanup.push_async_callback(workers.close)
         app.state.workers = workers
         relay = await container.get(OutboxRelay)
-        workers.start("outbox", relay.run(stop))
-        workers.start("dispatch", run_dispatch(container, stop))
+        dispatch = asyncio.Event()
+        workers.start(
+            "outbox",
+            relay.run(stop, cfg.database.async_database_url, channels={"dispatch": dispatch}),
+        )
+        workers.start("dispatch", run_dispatch(container, stop, dispatch))
         app.state.workers_started = True
         try:
             yield

@@ -2,7 +2,7 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from uuid import uuid7
 
-from sqlalchemy import Select, or_, select
+from sqlalchemy import Select, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.db.dto.dispatch import CancelClaim, DispatchClaim, ResultClaim
@@ -14,6 +14,42 @@ from src.core.db.repositories.timeline_entry import TimelineEntryRepository
 class DispatchRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
+
+    async def next_delay(self) -> float | None:
+        """Ближайшее действие, включая восстановление после потери владельца lease."""
+        run = Investigation
+        now = datetime.now(UTC)
+        # Для неотправленного Start deadline действует даже при занятом lease.
+        expires = case(
+            (run.admission_state == "not_sent", run.deadline),
+            (run.deadline.is_not(None), func.greatest(run.deadline, run.lease_until)),
+        )
+        can_start = (
+            (run.status == "pending")
+            & run.admission_state.in_(("unknown", "not_sent"))
+            & run.cancel_requested_at.is_(None)
+        )
+        can_cancel = (
+            run.admission_state.in_(("unknown", "admitted"))
+            & run.cancel_requested_at.is_not(None)
+            & run.cancel_delivered_at.is_(None)
+        )
+        can_read = ((run.admission_state == "admitted") | (run.status == "running")) & (
+            run.cancel_requested_at.is_(None) | run.cancel_delivered_at.is_not(None)
+        )
+        action = case(
+            (
+                can_start | can_cancel | can_read,
+                func.greatest(now, run.next_start_at, run.lease_until),
+            )
+        )
+        due = await self.session.scalar(
+            select(func.min(func.least(expires, action))).where(
+                run.status.in_(("pending", "running")),
+                run.project_id.not_in(select(ProjectTombstone.project_id)),
+            )
+        )
+        return None if due is None else max(0.0, (due - datetime.now(UTC)).total_seconds())
 
     async def claim_timeout(self) -> tuple[Investigation, Incident] | None:
         now = datetime.now(UTC)

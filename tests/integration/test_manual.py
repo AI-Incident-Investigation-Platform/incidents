@@ -36,13 +36,18 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
         assert token == "test-session"
         return principal
 
+    calls: list[str | None] = []
+
     def projects(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == f"/api/v1/projects/{project_id}/topology"
-        assert request.url.params["environment_id"] == str(environment_id)
+        assert request.url.path == f"/internal/v1/projects/{project_id}/health-counts"
         assert request.headers["Authorization"] == "Bearer test-session"
-        return httpx.Response(
-            200, json={"services": [{"service_id": str(service_id), "status": "healthy"}]}
-        )
+        calls.append(request.url.params.get("environment_id"))
+        if len(calls) == 3:
+            return httpx.Response(503)
+        if len(calls) == 4:
+            return httpx.Response(200, json={"healthy_services": 3, "total_services": 2})
+        total = 1 if "environment_id" in request.url.params else 1002
+        return httpx.Response(200, json={"healthy_services": 1, "total_services": total})
 
     try:
         async with engine.connect() as connection:
@@ -96,6 +101,12 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                     assert changed.json()["version"] == 2
                     assert changed.json()["description"] == "проверено"
                     assert changed.json()["service_ids"] == [str(service_id)]
+                    no_op = await client.patch(
+                        f"/api/v1/incidents/{incident_id}",
+                        headers={"If-Match": "2"},
+                        json={"description": "проверено", "service_ids": [str(service_id)]},
+                    )
+                    assert no_op.json() == changed.json()
                     cleared = await client.patch(
                         f"/api/v1/incidents/{incident_id}",
                         headers={"If-Match": "2"},
@@ -149,6 +160,11 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                         messages = (
                             await session.execute(select(outbox.c.body, outbox.c.destination))
                         ).all()
+                        assert [
+                            destination["exchange"]
+                            for body, destination in messages
+                            if body["type"] == "incident.updated"
+                        ] == ["incidents.live"] * 3
                         live_resolved = [
                             body
                             for body, destination in messages
@@ -158,6 +174,12 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                             and body["data"]["incident"]["status"] == "resolved"
                         ]
                         assert len(live_resolved) == 1
+                        resolved_id = next(
+                            body["message_id"]
+                            for body, _ in messages
+                            if body["type"] == "incident.resolved"
+                        )
+                        assert live_resolved[0]["causation_id"] == resolved_id
                         assert live_resolved[0]["data"] == {
                             "incident": resolved.json(),
                             "changed": ["status"],
@@ -205,6 +227,13 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                     assert counts["resolved_last_24h"] == 1
                     assert counts["active_investigations"] == 0
                     assert counts["healthy_services"] == counts["total_services"] == 1
+                    params = {"project_id": str(project_id)}
+                    whole = await client.get("/api/v1/overview", params=params)
+                    assert whole.json()["total_services"] == 1002
+                    assert calls == [str(environment_id), None]
+                    for _ in range(2):
+                        failed = await client.get("/api/v1/overview", params=params)
+                        assert failed.status_code == 503
             finally:
                 await projects_http.aclose()
                 await transaction.rollback()

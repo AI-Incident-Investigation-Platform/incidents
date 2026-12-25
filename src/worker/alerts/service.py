@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid7
 
+from aiip_kit.errors import DependencyUnavailableError, TransientError
 from aiip_kit.messaging.message import Actor, MessageV1
 from aiip_kit.messaging.topology import Destination, live_project
 
@@ -16,7 +17,8 @@ from src.core.db.models import (
     Investigation,
 )
 from src.core.db.uow import UnitOfWork
-from src.core.event_payloads import incident_payload, investigation_payload
+from src.core.event_payloads import incident_payload
+from src.core.projects.context import HttpProjectContextSource
 from src.worker.alerts.rules import (
     AlertData,
     correlation_key,
@@ -37,14 +39,50 @@ class AlertCommand:
 
 
 class AlertWorker:
-    def __init__(self, uow: UnitOfWork) -> None:
+    def __init__(self, uow: UnitOfWork, source: HttpProjectContextSource) -> None:
+        self._source = source
         self.uow = uow
 
     async def handle(self, command: AlertCommand, message: MessageV1) -> None:
-        await self._process(command, message)
+        names: dict[UUID, str] | None = {}
+        alert = command.alert
+        now = datetime.now(UTC)
+        if now - command.received_at <= timedelta(minutes=15) and (
+            message.expires_at is None or now <= message.expires_at
+        ):
+            try:
+                alias = None
+                if message.data.get("format") == "alertmanager":
+                    alias = alert.labels.get("service") or alert.labels.get("service_name")
+                services = await self._source.alert_services(
+                    command.project_id,
+                    alert.environment_id,
+                    list(dict.fromkeys(alert.service_ids)),
+                    alias,
+                )
+            except DependencyUnavailableError:
+                raise TransientError("projects unavailable") from None
+            else:
+                if services is None:
+                    names = None
+                else:
+                    names = {
+                        item.id: item.name
+                        for item in services
+                        if item.project_id == command.project_id
+                        and item.environment_id == alert.environment_id
+                        and (
+                            item.id in alert.service_ids or (alias and alias in item.external_names)
+                        )
+                    }
+                    if alias and len(names) != 1:
+                        names = {}
+        await self._process(command, message, names)
         await self.uow.commit()
 
-    async def _process(self, command: AlertCommand, message: MessageV1) -> None:
+    async def _process(
+        self, command: AlertCommand, message: MessageV1, names: dict[UUID, str] | None
+    ) -> None:
         project_id = command.project_id
         alert = command.alert
         receipt_id = command.receipt_id
@@ -80,7 +118,7 @@ class AlertWorker:
                 status="queued",
                 received_at=received_at,
             )
-        await self._record(command, message, receipt, existing, now)
+        await self._record(command, message, receipt, existing, now, names)
         self.uow.receipts.add(receipt)
 
     async def _record(
@@ -90,6 +128,7 @@ class AlertWorker:
         receipt: IngestReceipt,
         existing: Alert | None,
         now: datetime,
+        names: dict[UUID, str] | None,
     ) -> None:
         project_id = command.project_id
         alert = command.alert
@@ -107,6 +146,15 @@ class AlertWorker:
             receipt.resource_id = existing.id
             receipt.incident_id = existing.incident_id
             receipt.processed_at = now
+            return
+        if names is None:
+            self._reject(receipt, "invalid_environment_id", now)
+            return
+        if message.data.get("format") == "alertmanager":
+            # Хеш повторной доставки зависит от входа, а не от текущего каталога.
+            alert = alert.model_copy(update={"service_ids": list(names)})
+        if set(alert.service_ids) != names.keys():
+            self._reject(receipt, "invalid_service_id", now)
             return
         config = await self.uow.configs.latest(project_id)
         snapshot = config.snapshot if config else {}
@@ -144,7 +192,7 @@ class AlertWorker:
                 detected_at=alert.started_at,
                 version=1,
             )
-            await self.uow.incidents.add_with_services(incident, alert.service_ids)
+            await self.uow.incidents.add_with_services(incident, names)
             self.uow.timeline.add_entry(
                 incident.id, "incident.created", "Инцидент создан", "Алерт получен"
             )
@@ -178,7 +226,7 @@ class AlertWorker:
                         "description": incident.description,
                         "project_id": str(incident.project_id),
                         "environment_id": str(incident.environment_id),
-                        "service_ids": [str(value) for value in alert.service_ids],
+                        "service_ids": [str(value) for value in names],
                         "severity": incident.severity,
                         "status": incident.status,
                         "source": incident.source,
@@ -297,17 +345,13 @@ class AlertWorker:
                 parent_investigation_id=None,
             ).to_payload(),
         }
-        created = message.caused(
+        self.uow.timeline.add_entry(
+            incident.id,
             "investigation.created",
-            "incidents",
-            {"investigation": investigation_payload(run, incident)},
-            kind="event",
-            aggregate_type="investigation",
-            aggregate_id=run.id,
-            aggregate_version=1,
-            actor=Actor(kind="service", id="incidents"),
+            "Расследование запущено автоматически",
+            f"Попытка {run.attempt}",
+            investigation_id=run.id,
         )
-        await self.uow.enqueue(created, Destination.event("incidents", "investigation.created"))
         changed = message.caused(
             "incident.updated",
             "incidents",
@@ -321,9 +365,8 @@ class AlertWorker:
             aggregate_version=incident.version,
             actor=Actor(kind="service", id="incidents"),
         )
-        await self.uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
         await self.uow.enqueue(
-            changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
+            changed,
             Destination.live("incidents", live_project(incident.project_id)),
         )
 

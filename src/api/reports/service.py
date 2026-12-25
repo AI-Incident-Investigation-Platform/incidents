@@ -75,7 +75,7 @@ class ReportService:
         rows = rows[:limit]
         return ReportPageDTO(
             items=[row.payload for row in rows],
-            next_cursor=str(rows[-1].sequence) if has_more else None,
+            next_cursor=str(rows[-1].payload["sequence"]) if has_more else None,
         )
 
     async def hypotheses(

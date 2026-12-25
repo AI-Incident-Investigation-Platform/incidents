@@ -18,10 +18,11 @@ class FakeCatalog:
         environment_id: UUID,
         service_ids: list[UUID],
         authorization: str,
-    ) -> None:
+    ) -> dict[UUID, str]:
         self.calls.append((project_id, environment_id, list(service_ids)))
         if self._error is not None:
             raise self._error
+        return dict.fromkeys(service_ids, "svc")
 
 
 class CatalogTransport:
@@ -37,6 +38,7 @@ class CatalogTransport:
         self.environments = environments
         self.services = services
         self.status = status
+        self.name = "svc"
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if self.status != 200:
@@ -57,9 +59,9 @@ class CatalogTransport:
                 "items": [
                     {
                         "id": str(service_id),
-                        "project_id": "00000000-0000-0000-0000-000000000000",
+                        "project_id": request.url.path.split("/")[-2],
                         "environment_id": str(environment_id),
-                        "name": "svc",
+                        "name": self.name,
                         "external_names": [],
                         "description": "",
                         "repository_url": None,

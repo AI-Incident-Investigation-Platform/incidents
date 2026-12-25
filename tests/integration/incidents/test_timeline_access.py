@@ -8,6 +8,8 @@ import pytest
 import pytest_asyncio
 from aiip_kit.access.checker import FakeAccessChecker
 from aiip_kit.access.model import Principal
+from sqlalchemy import event
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.api.auth import BrowserAuth
@@ -15,6 +17,7 @@ from src.api.incidents.service import IncidentService
 from src.api.reports.service import ReportService
 from src.core.db.enums import TimelineMilestone
 from src.core.db.models import Incident, Investigation, Review, TimelineEntry
+from src.core.db.models import IncidentService as ServiceLink
 from src.core.db.uow import UnitOfWork
 from tests.support.app import app_with_dependencies
 from tests.support.catalog import FakeCatalog
@@ -66,6 +69,27 @@ async def test_project_page_ties(sessions: async_sessionmaker[AsyncSession]) -> 
                 )
             )
         await session.flush()
+        services = [uuid7(), uuid7()]
+        for service in services:
+            session.add(ServiceLink(incident_id=ids[1], service_id=service, name_snapshot="test"))
+        await session.flush()
+        connection = await session.connection()
+        statements: list[str] = []
+
+        def capture(*args: object) -> None:
+            statements.append(str(args[2]))
+
+        event.listen(connection.sync_connection, "before_cursor_execute", capture)
+        try:
+            result = await uow.incidents.list_incidents(project, limit=3, severity_sort=True)
+            assert len(statements) == 1
+            assert [row.id for row in result] == ids[::-1]
+            assert [set(row.service_ids) for row in result] == [set(), set(services), set()]
+            filtered = await uow.incidents.list_incidents(project, limit=3, service_id=services[0])
+            assert len(statements) == 2
+            assert len(filtered) == 1 and set(filtered[0].service_ids) == set(services)
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", capture)
         for ascending, expected in ((True, ids[2]), (False, ids[0])):
             page = await uow.incidents.list_incidents(
                 project, limit=2, ascending=ascending, before=(now, ids[1])
@@ -73,6 +97,22 @@ async def test_project_page_ties(sessions: async_sessionmaker[AsyncSession]) -> 
             assert [item.id for item in page] == [expected]
         history = await uow.investigations.list_for_project(project, limit=2, before=(now, runs[1]))
         assert [run.id for run in history] == runs[:1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-DB-006")
+async def test_pool_recovers_after_checkout_timeout() -> None:
+    engine = create_async_engine(
+        os.environ["AIIP_TEST_DATABASE_URL"], pool_size=1, max_overflow=0, pool_timeout=0.05
+    )
+    try:
+        async with engine.connect(), AsyncSession(engine) as session:
+            with pytest.raises(PoolTimeout):
+                await UnitOfWork(session).incidents.list_incidents(uuid7(), limit=1)
+        async with AsyncSession(engine) as session:
+            assert await UnitOfWork(session).incidents.list_incidents(uuid7(), limit=1) == []
+    finally:
+        await engine.dispose()
 
 
 async def seed_timeline(

@@ -17,6 +17,8 @@ def validate_patch(values: dict[str, Any]) -> dict[str, Any]:
     allowed = {"title", "description", "severity", "service_ids"}
     if not values or set(values) - allowed:
         raise InvalidRequestError("Нет допустимых полей для изменения")
+    if "service_ids" in values and values["service_ids"] is None:
+        raise InvalidRequestError("Ожидается список сервисов")
     if "title" in values:
         title = values["title"]
         if not isinstance(title, str) or not title.strip() or len(title) > 300:

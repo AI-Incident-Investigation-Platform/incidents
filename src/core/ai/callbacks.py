@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
-from uuid import UUID, uuid7
+from uuid import UUID
 
 from aiip_kit.messaging.message import Actor, MessageV1
 from aiip_kit.messaging.topology import Destination, live_investigation, live_project
@@ -120,6 +120,15 @@ class CallbackService:
             response = CallbackAckDTO(accepted=False, deduplicated=True)
             await self.uow.commit()
             return response
+        is_finished = run.status in TERMINAL_INVESTIGATION_STATUSES
+        if is_finished:
+            result = await self.uow.results.get(run.id)
+            if result is None or result.payload.get("schema_version") != "1.0":
+                response = CallbackAckDTO(accepted=False, deduplicated=False)
+                await self.uow.commit()
+                return response
+            if body.type in TERMINAL_EVENT_TYPES and body.type != f"investigation.{result.status}":
+                raise CallbackConflict("Терминальное событие не совпадает с результатом")
         if (
             await self.uow.events.event_by_sequence(body.investigation_id, body.sequence)
             is not None
@@ -131,15 +140,6 @@ class CallbackService:
             raise CallbackConflict("Терминальное событие уже записано")
         if terminal is not None and body.sequence > terminal.sequence:
             raise CallbackConflict("Событие после терминального sequence")
-        is_finished = run.status in TERMINAL_INVESTIGATION_STATUSES
-        if is_finished:
-            result = await self.uow.results.get(run.id)
-            if result is None or result.payload.get("schema_version") != "1.0":
-                response = CallbackAckDTO(accepted=False, deduplicated=False)
-                await self.uow.commit()
-                return response
-            if is_terminal_event and body.type != f"investigation.{result.status}":
-                raise CallbackConflict("Терминальное событие не совпадает с результатом")
         row = InvestigationEvent(
             investigation_id=body.investigation_id,
             sequence=body.sequence,
@@ -297,9 +297,8 @@ class CallbackService:
             actor=Actor(kind="service", id="ai-backend"),
             causation_id=event.message_id,
         )
-        await self.uow.enqueue(changed, Destination.event("incidents", "incident.updated"))
         await self.uow.enqueue(
-            changed.model_copy(update={"message_id": uuid7(), "causation_id": changed.message_id}),
+            changed,
             Destination.live("incidents", live_project(run.project_id)),
         )
         terminal = await self.uow.events.terminal_event(run.id)

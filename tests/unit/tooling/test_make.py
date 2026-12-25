@@ -69,7 +69,7 @@ def test_successful_build_writes_tag_after_import(tools: Path) -> None:
     assert tag.startswith("aiip-incidents:")
     calls = (tools / "calls").read_text().splitlines()
     assert len(calls) == 2
-    assert f"docker build -t {tag} ." in calls[0]
+    assert f"docker build --build-context kit=../aiip-kit -t {tag} ." in calls[0]
     assert f"k3d image import {tag} -c aiip" in calls[1]
 
 

@@ -29,7 +29,6 @@ class Service(BaseModel):
     allowed_origins: tuple[str, ...] = ("http://localhost", "https://localhost")
     worker_shutdown_seconds: float = Field(default=5, gt=0)
     worker_cancel_seconds: float = Field(default=5, gt=0)
-    dispatch_poll_interval: float = Field(default=1, gt=0)
     http_timeout: float = Field(default=2, gt=0)
 
 

@@ -3,8 +3,9 @@ import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from unittest.mock import Mock
 from urllib.parse import urlparse
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import pytest
 from aiip_kit.access.checker import FakeAccessChecker
@@ -27,6 +28,8 @@ from src.core.db.models import (
     outbox,
 )
 from src.core.db.uow import UnitOfWork
+from src.core.projects.context import HttpProjectContextSource
+from src.core.projects.context_dto import ContextServiceDTO
 from src.worker.alerts.consumer import handle_alert_command
 from src.worker.alerts.service import AlertWorker
 
@@ -35,7 +38,20 @@ async def handle_alert(
     sessions: async_sessionmaker[AsyncSession], message: MessageV1, attempt: int
 ) -> None:
     async with sessions() as session:
-        await handle_alert_command(AlertWorker(UnitOfWork(session)), message, attempt)
+        source = Mock(spec=HttpProjectContextSource)
+        assert message.project_id is not None
+        source.alert_services.return_value = [
+            ContextServiceDTO(
+                UUID(key),
+                message.project_id,
+                UUID(message.data["environment_id"]),
+                "checkout",
+                [],
+                datetime.now(UTC),
+            )
+            for key in message.data["payload"].get("service_ids", [])
+        ]
+        await handle_alert_command(AlertWorker(UnitOfWork(session), source), message, attempt)
 
 
 def _alert_command(
@@ -85,6 +101,13 @@ async def test_concurrent_deliveries_share_quota_and_creation_events() -> None:
                 ProjectConfig(project_id=project, version=1, snapshot={"alert_daily_limit": 2})
             )
 
+        invalid = command("bad-service")
+        source = Mock(spec=HttpProjectContextSource)
+        source.alert_services.return_value = [
+            ContextServiceDTO(service, project, uuid7(), "foreign", [], now)
+        ]
+        async with sessions() as session:
+            await handle_alert_command(AlertWorker(UnitOfWork(session), source), invalid, 1)
         first = command("same")
         replay = first.model_copy(update={"message_id": uuid7()})
         await asyncio.gather(
@@ -98,6 +121,7 @@ async def test_concurrent_deliveries_share_quota_and_creation_events() -> None:
                 ("accepted", None): 2,
                 ("duplicate", None): 1,
                 ("rejected", "daily_quota_exceeded"): 2,
+                ("rejected", "invalid_service_id"): 1,
             }
             incident = (await session.scalars(select(Incident))).one()
             assert incident.display_number == 1
@@ -107,7 +131,8 @@ async def test_concurrent_deliveries_share_quota_and_creation_events() -> None:
             assert len(alerts) == 2
             assert {r.resource_id for r in linked} == {a.id for a in alerts}
             assert (await session.scalars(select(QuotaCounter.used))).one() == 2
-            assert (await session.scalars(select(IncidentService.service_id))).one() == service
+            link = (await session.scalars(select(IncidentService))).one()
+            assert (link.service_id, link.name_snapshot) == (service, "checkout")
             assert (await session.scalars(select(TimelineEntry.incident_id))).one() == incident.id
             assert await session.scalar(select(func.count()).select_from(outbox)) == 2
     finally:
@@ -265,6 +290,8 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                         project_id=project_id,
                         lifecycle_version=1,
                     )
+                    if number == 1:
+                        trigger_id = command.message_id
                     await handle(command, 1)
                 async with sessions() as session:
                     incidents = (
@@ -280,6 +307,26 @@ async def test_matching_rule_autostarts_only_one_active_investigation() -> None:
                     assert len(incidents) == 1
                     assert incidents[0].status == "investigating"
                     assert len(runs) == 1 and runs[0].status == "pending"
+                    entry = (
+                        await session.scalars(
+                            select(TimelineEntry).where(
+                                TimelineEntry.event_type == "investigation.created"
+                            )
+                        )
+                    ).one()
+                    assert entry.investigation_id == runs[0].id
+                    updates = (
+                        await session.execute(
+                            select(outbox.c.body, outbox.c.destination).where(
+                                outbox.c.body["type"].astext.in_(
+                                    ["investigation.created", "incident.updated"]
+                                )
+                            )
+                        )
+                    ).one()
+                    assert updates.body["type"] == "incident.updated"
+                    assert updates.destination["exchange"] == "incidents.live"
+                    assert updates.body["causation_id"] == str(trigger_id)
                     start_request = runs[0].snapshot["start_request"]
                     assert start_request["investigation_id"] == str(runs[0].id)
                     assert start_request["incident_id"] == str(incidents[0].id)

@@ -66,7 +66,7 @@ run:
 build:
 	@set -euo pipefail; \
 	TAG=aiip-incidents:$$(date -u +%Y%m%d%H%M%S); \
-	docker build -t $$TAG .; \
+	docker build --build-context kit=../aiip-kit -t $$TAG .; \
 	k3d image import $$TAG -c $(CLUSTER); \
 	echo $$TAG > $(TAG_FILE); \
 	echo "собран $$TAG"

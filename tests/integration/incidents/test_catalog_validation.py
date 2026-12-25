@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.api.incidents.dto import CreateIncidentDTO
-from src.core.db.models import Incident, outbox
+from src.core.db.models import Incident, IncidentService, outbox
 from src.core.db.uow import UnitOfWork
 from tests.support.catalog import CatalogTransport
 from tests.support.projects import incident_service
@@ -113,4 +113,26 @@ async def test_create_accepts_owned_environment_and_services(
             body_for(project_id, environment_id, [service_id]),
             "Bearer test-session",
         )
+        transport.status = 503
+        same = await service.patch(
+            principal, view.id, {"service_ids": [service_id]}, view.version, "Bearer test-session"
+        )
+        assert same == view
+        transport.status = 200
+        transport.name = "renamed"
+        added = uuid7()
+        transport.services.append((added, environment_id))
+        await service.patch(
+            principal,
+            view.id,
+            {"service_ids": [service_id, added]},
+            view.version,
+            "Bearer test-session",
+        )
     assert view.service_ids == [service_id]
+    async with sessions() as session:
+        links = await session.scalars(select(IncidentService))
+        assert {link.service_id: link.name_snapshot for link in links} == {
+            service_id: "svc",
+            added: "renamed",
+        }

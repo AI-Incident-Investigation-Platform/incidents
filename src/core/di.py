@@ -9,7 +9,8 @@ from aiip_kit.access.checker import DragonflyAccessChecker
 from aiip_kit.access.source import HttpAclSource
 from aiip_kit.api_tokens.reader import DragonflyApiTokenReader
 from aiip_kit.messaging.publisher import AmqpPublisher
-from aiip_kit.outbox.relay import OutboxRelay
+from aiip_kit.messaging.topology import live_exchange
+from aiip_kit.outbox.relay import OutboxRelay, RelaySettings
 from aiip_kit.service_auth.jwks import JwksKeys
 from aiip_kit.service_auth.provider import AuthServiceTokenProvider
 from aiip_kit.service_auth.verifier import JwtServiceTokenVerifier
@@ -77,7 +78,7 @@ class IncidentsProvider(Provider):
             cleanup.push_async_callback(redis.aclose)
             http = httpx.AsyncClient(timeout=cfg.service.http_timeout)
             cleanup.push_async_callback(http.aclose)
-            publisher = AmqpPublisher(cfg.rabbitmq.url)
+            publisher = AmqpPublisher(cfg.rabbitmq.url, revisions=redis)
             cleanup.push_async_callback(publisher.close)
             yield Resources(engine=engine, http=http, redis=redis, publisher=publisher)
 
@@ -128,18 +129,20 @@ class IncidentsProvider(Provider):
             lambda action: service_tokens.token("ai-backend", [f"ai.investigations.{action}"]),
         )
 
-    @provide(scope=Scope.REQUEST)
-    def callbacks(
+    @provide
+    def project_context(
         self,
-        uow: UnitOfWork,
         resources: Resources,
         service_tokens: AuthServiceTokenProvider,
-    ) -> CallbackService:
-        source = HttpProjectContextSource(
+    ) -> HttpProjectContextSource:
+        return HttpProjectContextSource(
             resources.http,
             cfg.projects.url,
             lambda: service_tokens.token("projects", ["projects.config.read"]),
         )
+
+    @provide(scope=Scope.REQUEST)
+    def callbacks(self, uow: UnitOfWork, source: HttpProjectContextSource) -> CallbackService:
         return CallbackService(uow, source)
 
     @provide
@@ -198,7 +201,8 @@ class IncidentsProvider(Provider):
 
     @provide
     def relay(self, sessions: async_sessionmaker, resources: Resources) -> OutboxRelay:
-        return OutboxRelay(sessions, outbox, resources.publisher)
+        settings = RelaySettings(independent_exchange=live_exchange("incidents"))
+        return OutboxRelay(sessions, outbox, resources.publisher, settings)
 
     @provide(scope=Scope.REQUEST)
     def dispatch(

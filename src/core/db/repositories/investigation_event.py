@@ -29,6 +29,14 @@ class InvestigationEventRepository(BaseRepository[InvestigationEvent]):
     ) -> InvestigationEvent | None:
         return await self.session.get(InvestigationEvent, (investigation_id, sequence))
 
+    async def next_sequence(self, investigation_id: UUID) -> int:
+        last = await self.session.scalar(
+            select(func.max(InvestigationEvent.sequence)).where(
+                InvestigationEvent.investigation_id == investigation_id
+            )
+        )
+        return (last or 0) + 1
+
     async def terminal_event(self, investigation_id: UUID) -> InvestigationEvent | None:
         return await self.session.scalar(
             select(InvestigationEvent)
@@ -47,7 +55,6 @@ class InvestigationEventRepository(BaseRepository[InvestigationEvent]):
             select(InvestigationResult.investigation_id)
             .where(
                 InvestigationResult.investigation_id == InvestigationEvent.investigation_id,
-                InvestigationResult.payload["schema_version"].astext == "1.0",
                 func.concat("investigation.", InvestigationResult.status)
                 == InvestigationEvent.kind,
             )
@@ -59,7 +66,11 @@ class InvestigationEventRepository(BaseRepository[InvestigationEvent]):
                 .where(
                     InvestigationEvent.investigation_id == investigation_id,
                     InvestigationEvent.sequence > after_sequence,
-                    or_(InvestigationEvent.kind.not_in(TERMINAL_EVENT_TYPES), result_committed),
+                    or_(
+                        InvestigationEvent.kind.not_in(TERMINAL_EVENT_TYPES),
+                        result_committed
+                        & (InvestigationEvent.payload["sequence"].as_integer() > after_sequence),
+                    ),
                 )
                 .order_by(InvestigationEvent.sequence)
                 .limit(limit)

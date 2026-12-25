@@ -335,6 +335,14 @@ async def test_first_terminal_result_wins_and_review_does_not_change_report(
                         messages = (
                             await session.execute(select(outbox.c.body, outbox.c.destination))
                         ).all()
+                        assert not any(
+                            body["type"] == "investigation.created"
+                            or (
+                                body["type"] == "incident.updated"
+                                and destination["exchange"] != "incidents.live"
+                            )
+                            for body, destination in messages
+                        )
                         live_updates = [
                             body
                             for body, destination in messages

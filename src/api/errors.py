@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from src.api.error_schemas import ErrorDetail, ValidationDetails
 from src.api.middleware import problem
@@ -57,19 +58,23 @@ def register_error_handlers(app: FastAPI) -> None:
         return problem(request, 403, "permission_denied", "Недостаточно прав")
 
     @app.exception_handler(DependencyUnavailableError)
-    async def unavailable(request: Request, exc: Exception) -> JSONResponse:
+    async def unavailable(request: Request, exc: DependencyUnavailableError) -> JSONResponse:
+        log.warning("Недоступна зависимость: %s", exc.dependency)
         return problem(request, 503, "dependency_unavailable", "Смежный сервис недоступен")
 
     @app.exception_handler(SQLAlchemyError)
     async def database(request: Request, exc: SQLAlchemyError) -> JSONResponse:
         log.error(
-            "Ошибка базы данных",
+            "Ошибка базы данных: %s",
+            type(exc).__name__,
             extra={
                 "event": "http.database_error",
                 "request_id": request.state.request_id,
                 "error_type": type(exc).__name__,
             },
         )
+        if isinstance(exc, PoolTimeout):
+            return problem(request, 503, "dependency_unavailable", "База данных занята")
         return problem(request, 500, "internal_error", "Внутренняя ошибка")
 
     @app.exception_handler(Exception)

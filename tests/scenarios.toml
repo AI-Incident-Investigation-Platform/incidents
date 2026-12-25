@@ -11,6 +11,12 @@ layer = "unit"
 domain = "auth"
 
 [[scenario]]
+id = "INC-DB-006"
+title = "После таймаута занятого пула следующий запрос получает освобождённое соединение"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
 id = "INC-DB-005"
 title = "При одинаковом времени курсор инцидентов и расследований продолжает страницу по UUID"
 layer = "integration"
@@ -114,7 +120,7 @@ domain = "incidents"
 
 [[scenario]]
 id = "INC-MAN-006"
-title = "Ручной инцидент создаётся, правится и закрывается через API"
+title = "Ручной инцидент создаётся, правится и закрывается; сводка получает счётчики за один запрос и возвращает 503 при сбое projects"
 layer = "integration"
 domain = "incidents"
 
@@ -467,6 +473,18 @@ domain = "reviews"
 [[scenario]]
 id = "INC-REV-005"
 title = "Review без ключа добавляет отдельные записи (append-only)"
+layer = "integration"
+domain = "reviews"
+
+[[scenario]]
+id = "INC-REV-006"
+title = "Проверка Review требует пользовательский Bearer и review.write и не отдаёт содержимое"
+layer = "unit"
+domain = "reviews"
+
+[[scenario]]
+id = "INC-REV-007"
+title = "Проверка Review находит запись только в проекте родительского инцидента"
 layer = "integration"
 domain = "reviews"
 

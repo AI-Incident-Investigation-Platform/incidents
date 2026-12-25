@@ -7,15 +7,16 @@
 | Область | Текущее состояние |
 |---|---|
 | Модель и миграции | Модели и ревизии Alembic присутствуют; применять до запуска API |
+| Цель вложения content | Проверка Review по проекту и ID реализована; сценарии INC-REV-006 и INC-REV-007 |
 | Ручные инциденты, Review, расследования | Маршруты и сервисы реализованы; PostgreSQL integration и Docker smoke с `/health`/`/ready` прошли |
 | Алерты | Consumer, квитанции, дедупликация, правила корреляции, квоты и автостарт реализованы; источник снимков `projects` подключён в коде, сквозной прогон с живым сервисом не подтверждён |
 | AI | Dispatch, callbacks и чтение результатов присутствуют; сквозной прогон с живым AI Backend не подтверждён |
-| События | Outbox и relay присутствуют; потребители realtime/notifications подключаются отдельно |
+| События | `incident.updated` отправляется только в live, `investigation.created` сохраняется в timeline. Доменная публикация этих двух событий из `backend/messaging.md` снята из-за отсутствия получателей. Локальные отмена и таймаут доступны в replay и live |
 | Удаление проекта | Consumer `project.deleting` удаляет данные порциями, пишет `cleanup.completed`; повтор и защита от нового ручного инцидента проверены на PostgreSQL |
 
 Счётчики `GET /api/v1/overview` и AI context прошли HTTP-проверки
 на PostgreSQL с подменой projects. `project_id` обязателен в реализации
-и общем OpenAPI. Для живого overview нужен маршрут топологии projects.
+и общем OpenAPI. Для Overview нужен [внутренний маршрут health-counts](../../docs/12_INTERSERVICE_CONTRACTS.md#2-универсальные-wire-правила) в `projects`.
 Ошибки HTTP-валидации в публичном и callback API используют
 `error.details.errors[]` с полями `field` и `message`.
 Для полного AI context нужен внутренний источник каталога и выкаток.
