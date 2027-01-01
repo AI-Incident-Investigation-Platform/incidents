@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from src.api.auth import BrowserAuth
 from src.api.incidents.service import IncidentService
+from src.api.investigations.service import InvestigationService
 from src.api.reports.service import ReportService
 from src.core.db.enums import TimelineMilestone
 from src.core.db.models import Incident, Investigation, Review, TimelineEntry
@@ -88,6 +89,16 @@ async def test_project_page_ties(sessions: async_sessionmaker[AsyncSession]) -> 
             filtered = await uow.incidents.list_incidents(project, limit=3, service_id=services[0])
             assert len(statements) == 2
             assert len(filtered) == 1 and set(filtered[0].service_ids) == set(services)
+            access = FakeAccessChecker()
+            principal = Principal(uuid7(), uuid7())
+            access.allow(project, principal.user_id, "project.read")
+            investigations = InvestigationService(uow, access)
+            for size in (1, 3):
+                statements.clear()
+                attempts = await investigations.list_for_project(principal, project, limit=size)
+                assert [item.id for item in attempts.items] == runs[::-1][:size]
+                assert all(item.environment_id == env for item in attempts.items)
+                assert len(statements) == 1
         finally:
             event.remove(connection.sync_connection, "before_cursor_execute", capture)
         for ascending, expected in ((True, ids[2]), (False, ids[0])):
@@ -96,7 +107,7 @@ async def test_project_page_ties(sessions: async_sessionmaker[AsyncSession]) -> 
             )
             assert [item.id for item in page] == [expected]
         history = await uow.investigations.list_for_project(project, limit=2, before=(now, runs[1]))
-        assert [run.id for run in history] == runs[:1]
+        assert [(run.id, environment) for run, environment in history] == [(runs[0], env)]
 
 
 @pytest.mark.asyncio

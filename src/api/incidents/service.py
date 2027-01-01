@@ -29,7 +29,7 @@ from src.api.incidents.utils import encode_cursor, read_cursor
 from src.core.db.dto.incident import IncidentDetailsDTO
 from src.core.db.dto.timeline_entry import TimelineMilestoneDTO
 from src.core.db.enums import TimelineMilestone
-from src.core.db.models import Incident, Review
+from src.core.db.models import IdempotencyKey, Incident, Review
 from src.core.db.uow import UnitOfWork
 from src.core.errors import (
     DomainNotFound,
@@ -58,7 +58,7 @@ def _read_severity_cursor(value: str | None) -> tuple[int, datetime, UUID] | Non
     try:
         raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
         rank, timestamp, incident_id = json.loads(raw)
-        if type(rank) is not int or rank not in {1, 2, 3, 4}:
+        if type(rank) is not int or rank not in {1, 2, 3, 4} or not isinstance(incident_id, str):
             raise ValueError
         return rank, datetime.fromisoformat(timestamp), UUID(incident_id)
     except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
@@ -113,10 +113,9 @@ class IncidentService:
         )
 
     async def _project_id(self, incident_id: UUID) -> UUID:
-        incident = await self.uow.incidents.get(incident_id)
-        if incident is None:
+        project_id = await self.uow.incidents.project_id(incident_id)
+        if project_id is None:
             raise IncidentNotFound
-        project_id = incident.project_id
         await self.uow.rollback()
         return project_id
 
@@ -154,14 +153,41 @@ class IncidentService:
 
         return message
 
+    async def _replay_creation(self, row: IdempotencyKey, digest: str) -> IncidentDetailsDTO:
+        if row.request_hash != digest:
+            raise IdempotencyConflict
+        if row.response is None:
+            raise IncidentConflict("Незавершённый повтор запроса")
+        view = _incident_snapshot.validate_python(row.response["incident"])
+        await self.uow.commit()
+        return view
+
     async def create(
-        self, principal: Principal, body: CreateIncidentDTO, authorization: str
+        self,
+        principal: Principal,
+        body: CreateIncidentDTO,
+        authorization: str,
+        key: str | None = None,
     ) -> IncidentDetailsDTO:
         grant = await self._access.require(principal, body.project_id, "incident.manage")
+        row = None
+        if key is not None:
+            digest = request_hash(asdict(body))
+            scope = (body.project_id, principal.user_id, "incident.create", key)
+            # Повтор не зависит от последующих изменений каталога.
+            row = await self.uow.idempotency_keys.find(*scope)
+            if row is not None:
+                await self.uow.tombstones.require_active(body.project_id)
+                return await self._replay_creation(row, digest)
+            await self.uow.rollback()
         names = await self._catalog.validate(
             body.project_id, body.environment_id, body.service_ids, authorization
         )
         await self.uow.tombstones.require_active(body.project_id)
+        if key is not None:
+            row, fresh = await self.uow.idempotency_keys.reserve(*scope, digest)
+            if not fresh:
+                return await self._replay_creation(row, digest)
         display_number = await self.uow.incidents.next_display_number(body.project_id)
         incident = Incident(
             project_id=body.project_id,
@@ -180,22 +206,25 @@ class IncidentService:
             incident.id, "incident.created", "Инцидент создан", "Ручное создание"
         )
         await self.uow.flush()
+        payload = {"incident": _incident_snapshot.dump_python(view, mode="json")}
+        if row is not None:
+            row.response = payload
         await self._event(
             incident,
             "incident.created",
             principal.user_id,
             grant.lifecycle_version,
-            {"incident": _incident_snapshot.dump_python(view, mode="json")},
+            payload,
         )
         await self.uow.commit()
         return view
 
     async def get(self, principal: Principal, incident_id: UUID) -> IncidentDetailsDTO:
         await self._access.require(principal, await self._project_id(incident_id), "project.read")
-        incident = await self.uow.incidents.get(incident_id)
+        incident = await self.uow.incidents.snapshot(incident_id)
         if incident is None:
             raise IncidentNotFound
-        return await self.uow.incidents.details(incident)
+        return incident
 
     async def list(
         self,
@@ -269,18 +298,15 @@ class IncidentService:
         names: dict[UUID, str] = {}
         service_ids = values.get("service_ids")
         if service_ids is not None:
-            incident = await self.uow.incidents.get(incident_id)
-            if incident is None:
+            snapshot = await self.uow.incidents.snapshot(incident_id)
+            if snapshot is None:
                 raise IncidentNotFound
-            environment_id = incident.environment_id
-            current = {item.service_id for item in await self.uow.incidents.services(incident_id)}
-            same_services = incident.version == version and current == set(service_ids)
             await self.uow.rollback()
-            if same_services:
+            if snapshot.version == version and set(snapshot.service_ids) == set(service_ids):
                 del values["service_ids"]
             else:
                 names = await self._catalog.validate(
-                    grant.project_id, environment_id, service_ids, authorization
+                    grant.project_id, snapshot.environment_id, service_ids, authorization
                 )
         await self.uow.tombstones.require_active(grant.project_id)
         incident = await self.uow.incidents.get(incident_id, lock=True)
@@ -291,17 +317,17 @@ class IncidentService:
         changed = []
         for field, value in values.items():
             if field == "service_ids":
-                previous = [
-                    item.service_id for item in await self.uow.incidents.services(incident.id)
-                ]
-                if set(previous) != set(names):
+                existing = {
+                    item.service_id: item for item in await self.uow.incidents.services(incident.id)
+                }
+                if existing.keys() != names.keys():
                     changed.append(field)
-                    await self.uow.incidents.replace_services(incident.id, names)
+                    await self.uow.incidents.replace_services(incident.id, names, existing)
                     await self.uow.incidents.add_change(
                         incident.id,
                         principal.user_id,
                         field,
-                        [str(x) for x in previous],
+                        [str(x) for x in existing],
                         [str(x) for x in names],
                     )
             else:
@@ -370,7 +396,11 @@ class IncidentService:
         target = resolve_status(
             incident.status,
             body.status,
-            active_investigation=await self.uow.incidents.active_investigation(incident.id),
+            active_investigation=(
+                body.status == "resolved"
+                and incident.status != "resolved"
+                and await self.uow.incidents.active_investigation(incident.id)
+            ),
         )
         changed = target != incident.status
         if changed:
@@ -437,8 +467,7 @@ class IncidentService:
         grant = await self._access.require(
             principal, await self._project_id(incident_id), "project.read"
         )
-        incident = await self.uow.incidents.get(incident_id)
-        if incident is None:
+        if await self.uow.incidents.project_id(incident_id) is None:
             raise IncidentNotFound
         if grant.has("report.read"):
             rows = await self.uow.timeline.for_incident(incident_id, limit + 1, read_cursor(cursor))
@@ -513,13 +542,15 @@ class IncidentService:
                 response = _review_snapshot.validate_python(row.response["review"])
                 await self.uow.commit()
                 return response
-        incident = await self.uow.incidents.get(incident_id, lock=True)
+        incident = await self.uow.incidents.lock_for_review(incident_id)
         if incident is None:
             raise IncidentNotFound
-        investigation = await self.uow.incidents.investigation(body.investigation_id)
-        if investigation is None or investigation.incident_id != incident_id:
+        status = await self.uow.investigations.status_for_incident(
+            incident_id, body.investigation_id
+        )
+        if status is None:
             raise IncidentNotFound
-        if investigation.status not in {
+        if status not in {
             "completed",
             "inconclusive",
             "failed",
@@ -575,8 +606,7 @@ class IncidentService:
         cursor: str | None = None,
     ) -> PageDTO[ReviewDTO]:
         await self._access.require(principal, await self._project_id(incident_id), "report.read")
-        incident = await self.uow.incidents.get(incident_id)
-        if incident is None:
+        if await self.uow.incidents.project_id(incident_id) is None:
             raise IncidentNotFound
         rows = await self.uow.reviews.for_incident(incident_id, limit + 1, read_cursor(cursor))
         has_more = len(rows) > limit

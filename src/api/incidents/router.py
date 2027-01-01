@@ -56,9 +56,12 @@ def _build_router() -> APIRouter:
         user: BrowserPrincipal,
         service: FromDishka[IncidentService],
         access_token: Annotated[str | None, Cookie()] = None,
+        idempotency_key: Annotated[
+            str | None, Header(alias="Idempotency-Key", min_length=16, max_length=128)
+        ] = None,
     ) -> IncidentView:
         result = await service.create(
-            user, CreateIncidentDTO(**body.model_dump()), f"Bearer {access_token}"
+            user, CreateIncidentDTO(**body.model_dump()), f"Bearer {access_token}", idempotency_key
         )
         return IncidentView.model_validate(result)
 
