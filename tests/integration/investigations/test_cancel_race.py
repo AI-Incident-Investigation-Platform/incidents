@@ -16,7 +16,7 @@ from src.core.ai.schemas import AIResultIn
 from src.core.db.dto.dispatch import CancelClaim
 from src.core.db.models import Incident, Investigation, RcaReport, outbox
 from src.core.db.repositories.dispatch import DispatchRepository
-from src.core.db.repositories.investigation import InvestigationRepository
+from src.core.db.repositories.project_tombstone import ProjectTombstoneRepository
 from src.core.db.uow import UnitOfWork
 from tests.support.ai import result_payload
 from tests.support.projects import callback_service
@@ -58,8 +58,8 @@ async def test_commands_reload_state_after_incident_lock(
     access.allow(project_id, principal.user_id, "investigation.run")
     read = asyncio.Event()
     resume = asyncio.Event()
-    original_get = InvestigationRepository.get
-    reads = 0
+    original_gate = ProjectTombstoneRepository.require_active
+    retained: list[Investigation] = []
     operation: asyncio.Task[CancelAckDTO | InvestigationDetailsDTO | None] | None = None
     lease_token = uuid7()
 
@@ -82,19 +82,15 @@ async def test_commands_reload_state_after_incident_lock(
             assert return_value is None
         return None
 
-    async def synchronized_get(
-        repo: InvestigationRepository, investigation_id: UUID, *, lock: bool = False
-    ) -> Investigation | None:
-        nonlocal reads
-        row = await original_get(repo, investigation_id, lock=lock)
-        if asyncio.current_task() is operation and not lock:
-            reads += 1
-            # Первое чтение определяет проект в отдельной транзакции, второе
-            # загружает ORM-объект внутри транзакции команды.
-            if reads == 2:
-                read.set()
-                await resume.wait()
-        return row
+    async def pause_before_gate(repo: ProjectTombstoneRepository, target: UUID) -> None:
+        if asyncio.current_task() is operation:
+            # Сохраняем устаревший объект в identity map до повторного чтения под lock.
+            stale = await repo.session.get(Investigation, run_id)
+            assert stale is not None
+            retained.append(stale)
+            read.set()
+            await resume.wait()
+        await original_gate(repo, target)
 
     try:
         async with sessions.begin() as session:
@@ -131,7 +127,7 @@ async def test_commands_reload_state_after_incident_lock(
                     ),
                 )
             )
-        monkeypatch.setattr(InvestigationRepository, "get", synchronized_get)
+        monkeypatch.setattr(ProjectTombstoneRepository, "require_active", pause_before_gate)
         async with asyncio.timeout(10):
             operation = asyncio.create_task(perform())
             await read.wait()

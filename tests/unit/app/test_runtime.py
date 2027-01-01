@@ -8,14 +8,74 @@ import httpx
 import pytest
 from dishka import make_async_container
 from httpx import AsyncClient as ASGIClient
+from prometheus_client import REGISTRY
+from redis.exceptions import TimeoutError as RedisTimeout
+from sqlalchemy import create_engine, event
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.datastructures import State
+from starlette.types import Message, Receive, Scope, Send
 
 from src import main as runtime
+from src.api.middleware import MetricsMiddleware
 from src.core import di
 from src.core.config import cfg
+from src.core.db.connection import connect as postgres_connect
 from src.core.lifecycle.workers import BackgroundWorkers
 from src.worker import project_events
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-RUN-012")
+async def test_ready_recovers_after_ping_timeout(resources: SimpleNamespace) -> None:
+    resources.redis.ping.side_effect = [RedisTimeout("diagnostic"), False, True]
+    app = runtime.app
+    async with (
+        app.router.lifespan_context(app),
+        ASGIClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        response = await client.get("/ready")
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "dependency_unavailable"
+        assert "diagnostic" not in response.text
+        assert (await client.get("/ready")).status_code == 503
+        assert (await client.get("/ready")).status_code == 200
+        assert resources.redis.ping.await_count == 3
+        assert resources.engine.connect.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-RUN-013")
+@pytest.mark.parametrize("phase", ["before", "sending", "after"])
+async def test_cancelled_request_preserves_sent_status(
+    phase: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def cancel(scope: Scope, receive: Receive, send: Send) -> None:
+        if phase != "before":
+            await send({"type": "http.response.start", "status": 202})
+        raise asyncio.CancelledError
+
+    async def transport_app(scope: Scope, receive: Receive, send: Send) -> None:
+        async def forward(message: Message) -> None:
+            if phase == "sending":
+                raise asyncio.CancelledError
+            await send(message)
+
+        await MetricsMiddleware(cancel)(scope, receive, forward)
+
+    def count(status: str) -> float:
+        labels = {"method": "POST", "path": "unmatched", "status": status}
+        return REGISTRY.get_sample_value("http_requests_total", labels) or 0
+
+    label = "202" if phase == "after" else "cancelled"
+    before, errors = count(label), count("500")
+    transport = httpx.ASGITransport(app=transport_app)
+    async with ASGIClient(transport=transport, base_url="http://test") as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.post("/operation")
+    assert count(label) == before + 1
+    assert count("500") == errors
+    assert [r.__dict__.get("event") for r in caplog.records] == ["http.cancelled"]
+    assert caplog.records[0].__dict__["status_code"] == (202 if phase == "after" else None)
 
 
 @pytest.mark.asyncio
@@ -53,6 +113,7 @@ def resources(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
     )
     engine = MagicMock(spec=AsyncEngine)
+    engine.sync_engine = create_engine("postgresql+asyncpg://")
     engine.dispose = AsyncMock()
     engine.connect.return_value.__aenter__.return_value.execute = AsyncMock()
     http = SimpleNamespace(aclose=AsyncMock())
@@ -186,6 +247,7 @@ async def test_runtime_readiness_tracks_startup_and_shutdown(resources: SimpleNa
     async with ASGIClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.get("/ready")).status_code == 503
         async with app.router.lifespan_context(app):
+            assert event.contains(resources.engine.sync_engine, "do_connect", postgres_connect)
             assert (await client.get("/health")).status_code == 200
             response = await client.get("/ready")
             assert response.status_code == 200 and response.json() == {"status": "ok"}

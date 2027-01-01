@@ -3,6 +3,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import Select, case, func, select, tuple_
+from sqlalchemy.orm import load_only
 
 from src.core.db.dto.incident import IncidentCounts, IncidentDetailsDTO, IncidentDTO
 from src.core.db.models import (
@@ -16,6 +17,17 @@ from src.core.db.repositories.base import BaseRepository
 
 class IncidentRepository(BaseRepository[Incident]):
     model = Incident
+
+    async def project_id(self, incident_id: UUID) -> UUID | None:
+        return await self.session.scalar(
+            select(Incident.project_id).where(Incident.id == incident_id)
+        )
+
+    async def environment_id(self, incident_id: UUID, *, lock: bool = False) -> UUID | None:
+        statement = select(Incident.environment_id).where(Incident.id == incident_id)
+        if lock:
+            statement = statement.with_for_update()
+        return await self.session.scalar(statement)
 
     async def next_display_number(self, project_id: UUID) -> int:
         """Caller holds the project transaction lock through insertion, even for #1."""
@@ -44,20 +56,41 @@ class IncidentRepository(BaseRepository[Incident]):
             statement = statement.with_for_update().execution_options(populate_existing=True)
         return await self.session.scalar(statement)
 
+    @staticmethod
+    def _with_services() -> Select[tuple[Incident, list[UUID]]]:
+        service_ids = (
+            select(func.array_agg(IncidentService.service_id))
+            .where(IncidentService.incident_id == Incident.id)
+            .correlate(Incident)
+            .scalar_subquery()
+        )
+        return select(Incident, service_ids)
+
+    async def snapshot(self, incident_id: UUID) -> IncidentDetailsDTO | None:
+        statement = self._with_services().where(Incident.id == incident_id)
+        statement = statement.execution_options(populate_existing=True)
+        row = (await self.session.execute(statement)).one_or_none()
+        return await self.details(row[0], row[1] or []) if row else None
+
     async def services(self, incident_id: UUID) -> list[IncidentService]:
         result = await self.session.scalars(
             select(IncidentService).where(IncidentService.incident_id == incident_id)
         )
         return list(result)
 
-    async def details(self, incident: Incident) -> IncidentDetailsDTO:
+    async def details(
+        self, incident: Incident, service_ids: list[UUID] | None = None
+    ) -> IncidentDetailsDTO:
+        if service_ids is None:
+            service_ids = [item.service_id for item in await self.services(incident.id)]
         return IncidentDetailsDTO(
             **asdict(IncidentDTO.from_orm(incident)),
-            service_ids=[item.service_id for item in await self.services(incident.id)],
+            service_ids=service_ids,
         )
 
-    async def replace_services(self, incident_id: UUID, names: dict[UUID, str]) -> None:
-        existing = {item.service_id: item for item in await self.services(incident_id)}
+    async def replace_services(
+        self, incident_id: UUID, names: dict[UUID, str], existing: dict[UUID, IncidentService]
+    ) -> None:
         for service_id, item in existing.items():
             if service_id not in names:
                 await self.session.delete(item)
@@ -113,8 +146,14 @@ class IncidentRepository(BaseRepository[Incident]):
         opened, critical, running, resolved = result.one()
         return IncidentCounts(opened, critical, running, resolved)
 
-    async def investigation(self, investigation_id: UUID) -> Investigation | None:
-        return await self.session.get(Investigation, investigation_id)
+    async def lock_for_review(self, incident_id: UUID) -> Incident | None:
+        return await self.session.scalar(
+            select(Incident)
+            .where(Incident.id == incident_id)
+            .options(load_only(Incident.project_id, raiseload=True))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
 
     async def add_change(
         self, incident_id: UUID, actor_id: UUID, field: str, old: object, new: object
@@ -146,13 +185,7 @@ class IncidentRepository(BaseRepository[Incident]):
         severity_sort: bool = False,
         severity_before: tuple[int, datetime, UUID] | None = None,
     ) -> list[IncidentDetailsDTO]:
-        service_ids = (
-            select(func.array_agg(IncidentService.service_id))
-            .where(IncidentService.incident_id == Incident.id)
-            .correlate(Incident)
-            .scalar_subquery()
-        )
-        statement = select(Incident, service_ids).where(Incident.project_id == project_id)
+        statement = self._with_services().where(Incident.project_id == project_id)
         if status:
             statement = statement.where(Incident.status == status)
         if environment_id is not None:

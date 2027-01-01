@@ -88,7 +88,7 @@ migrate-job:
 
 deploy:
 	@test -f $(TAG_FILE) || { echo "нет $(TAG_FILE): сначала make build"; exit 1; }
-	@grep -q "aiip-incidents:dev" k8s/incidents.yaml || { echo "в k8s/incidents.yaml нет aiip-incidents:dev — замена образа не сработает"; exit 1; }
+	@grep -q "aiip-incidents:dev" k8s/deployment.yaml || { echo "в k8s/deployment.yaml нет aiip-incidents:dev — замена образа не сработает"; exit 1; }
 	@set -euo pipefail; \
 	IMAGE=$$(cat $(TAG_FILE)); \
 	kubectl kustomize k8s | sed "s|aiip-incidents:dev|$$IMAGE|" | $(KUBECTL) apply -f -; \

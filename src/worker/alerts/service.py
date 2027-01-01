@@ -279,7 +279,8 @@ class AlertWorker:
     ) -> None:
         if incident.status == "resolved":
             return
-        if await self.uow.incidents.active_investigation(incident.id):
+        latest, active = await self.uow.investigations.attempts(incident.id)
+        if active:
             return
         gate = await self.uow.autostart_gates.get(incident.project_id, incident.id)
         if gate is not None and gate.next_allowed_at > now:
@@ -291,11 +292,10 @@ class AlertWorker:
         ):
             return
         budget = ExecutionBudget.model_validate(budgets.get("agent_budget", {}))
-        history = await self.uow.investigations.history(incident.id)
         run = Investigation(
             incident_id=incident.id,
             project_id=incident.project_id,
-            attempt=max((item.attempt for item in history), default=0) + 1,
+            attempt=latest + 1,
             status="pending",
             snapshot={
                 "incident_id": str(incident.id),
@@ -329,7 +329,7 @@ class AlertWorker:
         incident.updated_at = now
         incident.version += 1
         await self.uow.flush()
-        services = await self.uow.incidents.services(incident.id)
+        service_ids = [item.service_id for item in await self.uow.incidents.services(incident.id)]
         run.snapshot = {
             **run.snapshot,
             "start_request": StartRequestDTO(
@@ -337,7 +337,7 @@ class AlertWorker:
                 incident_id=incident.id,
                 project_id=incident.project_id,
                 environment_id=incident.environment_id,
-                service_ids=tuple(item.service_id for item in services),
+                service_ids=tuple(service_ids),
                 detected_at=incident.detected_at,
                 alert_summary=incident.title,
                 budget=budget.to_dto(),
@@ -356,7 +356,7 @@ class AlertWorker:
             "incident.updated",
             "incidents",
             {
-                "incident": await incident_payload(self.uow.incidents, incident),
+                "incident": await incident_payload(self.uow.incidents, incident, service_ids),
                 "changed": ["status"],
             },
             kind="event",

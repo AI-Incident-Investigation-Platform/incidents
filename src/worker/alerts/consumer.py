@@ -18,6 +18,7 @@ from dishka import AsyncContainer
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.config import cfg
+from src.core.db.connection import PostgresConnectionRefused
 from src.worker.alerts.rules import parse_alert
 from src.worker.alerts.service import AlertCommand, AlertWorker
 
@@ -54,7 +55,7 @@ async def start_alert_consumer(
         max_length=cfg.alert_queue.max_messages,
         max_bytes=cfg.alert_queue.max_bytes,
         prefetch=cfg.alert_queue.prefetch,
-        transient=(TransientError, SQLAlchemyError),
+        transient=(TransientError, SQLAlchemyError, PostgresConnectionRefused),
     )
     consumer = Consumer(channel, spec, handle)
     await channel.set_qos(prefetch_count=spec.prefetch)

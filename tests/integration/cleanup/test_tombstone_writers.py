@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import UUID, uuid7
 
 import pytest
@@ -10,7 +11,8 @@ from aiip_kit.access.checker import FakeAccessChecker
 from aiip_kit.access.model import Principal
 from aiip_kit.errors import ProjectNotFoundError
 from aiip_kit.messaging.message import MessageV1
-from sqlalchemy import func, select, text
+from sqlalchemy import Connection, event, func, select, text
+from sqlalchemy.engine import AdaptedConnection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.api.incidents.dto import (
@@ -20,6 +22,7 @@ from src.api.incidents.dto import (
     ReviewDTO,
 )
 from src.api.investigations.service import InvestigationService
+from src.api.reports.service import ReportService
 from src.core.ai.schemas import AIResultIn, InvestigationEventIn
 from src.core.db.dto.dispatch import CancelClaim, DispatchClaim, ResultClaim
 from src.core.db.models import (
@@ -40,6 +43,7 @@ from src.core.db.repositories.cleanup import CleanupRepository
 from src.core.db.repositories.dispatch import DispatchRepository
 from src.core.db.repositories.incident import IncidentRepository
 from src.core.db.uow import UnitOfWork
+from src.core.errors import IncidentNotFound, InvestigationNotFound, ReportNotFound
 from tests.support.ai import result_payload
 from tests.support.catalog import FakeCatalog
 from tests.support.projects import callback_service, handle_cleanup, incident_service
@@ -108,6 +112,77 @@ def access_for(project_id: UUID) -> tuple[Principal, FakeAccessChecker]:
         "report.read",
     )
     return principal, access
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-DEL-005")
+@pytest.mark.parametrize(
+    "view",
+    ["page", "detail", "history", "report", "timeline", "reviews", "alerts", "cancel", "retry"],
+)
+async def test_read_during_cleanup(sessions: async_sessionmaker[AsyncSession], view: str) -> None:
+    project, incident, run, _ = await seed(sessions, "result")
+    principal, access = access_for(project)
+    async with sessions() as session:
+        body = AIResultIn.model_validate(result_payload(incident, run))
+        await callback_service(UnitOfWork(session)).result(body.to_dto())
+
+    async def cleanup(_: object) -> None:
+        message = MessageV1.event(
+            "project.deleting", "projects", {}, project_id=project, lifecycle_version=1
+        )
+        await handle_cleanup(sessions, message, 1)
+
+    reads = 0
+
+    def after_read(connection: Connection, *args: object) -> None:
+        nonlocal reads
+        reads += 1
+        # Удаление на другом соединении после SELECT, до следующего чтения.
+        if reads == (2 if view == "detail" else 1):
+            driver = connection.connection.dbapi_connection
+            assert isinstance(driver, AdaptedConnection)
+            driver.run_async(cleanup)
+
+    async with sessions() as session:
+        uow = UnitOfWork(session)
+        incidents = incident_service(uow, access, catalog=FakeCatalog())
+        investigations = InvestigationService(uow, access)
+        reports = ReportService(uow, access)
+        engine = session.get_bind()
+        event.listen(engine, "after_cursor_execute", after_read)
+        try:
+            if view == "page":
+                page = await investigations.list_for_project(principal, project)
+                assert [item.id for item in page.items] == [run]
+            elif view == "detail":
+                assert (await investigations.get(principal, run)).id == run
+            elif view == "history":
+                with pytest.raises(IncidentNotFound):
+                    await investigations.list_for_incident(principal, incident)
+            elif view == "timeline":
+                with pytest.raises(IncidentNotFound):
+                    await incidents.timeline(principal, incident)
+            elif view == "reviews":
+                with pytest.raises(IncidentNotFound):
+                    await incidents.reviews(principal, incident)
+            elif view == "alerts":
+                assert not (await reports.alerts(principal, incident, 10, None)).items
+            elif view == "cancel":
+                with pytest.raises(InvestigationNotFound):
+                    await investigations.cancel(principal, run)
+            elif view == "retry":
+                with pytest.raises(InvestigationNotFound):
+                    await investigations.retry(principal, run, "deleted")
+            else:
+                assert (await reports.internal_report(run)).incident.id == str(incident)
+        finally:
+            event.remove(engine, "after_cursor_execute", after_read)
+        assert not (await investigations.list_for_project(principal, project)).items
+        with pytest.raises(InvestigationNotFound):
+            await investigations.get(principal, run)
+        with pytest.raises(ReportNotFound):
+            await reports.internal_report(run)
 
 
 @pytest.mark.asyncio
@@ -273,20 +348,18 @@ async def test_writer_holds_project_gate_until_commit_before_cleanup(
     project_id, incident_id, run_id, _ = await seed(sessions, "review")
     principal, access = access_for(project_id)
     locked, resume = asyncio.Event(), asyncio.Event()
-    original = IncidentRepository.get
+    original = IncidentRepository.lock_for_review
     writer = None
     cleanup = None
 
-    async def pause(
-        repo: IncidentRepository, target: UUID, *, lock: bool = False
-    ) -> Incident | None:
-        row = await original(repo, target, lock=lock)
-        if lock and asyncio.current_task() is writer:
+    async def pause(repo: IncidentRepository, target: UUID) -> Incident | None:
+        row = await original(repo, target)
+        if asyncio.current_task() is writer:
             locked.set()
             await resume.wait()
         return row
 
-    monkeypatch.setattr(IncidentRepository, "get", pause)
+    monkeypatch.setattr(IncidentRepository, "lock_for_review", pause)
     try:
 
         async def add_review() -> ReviewDTO:
@@ -369,3 +442,32 @@ async def test_tombstoned_candidate_does_not_starve_active_project(
         assert deleted is not None
         assert deleted.status == "pending"
         assert deleted.lease_token == deleted_lease
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-AI-014")
+@pytest.mark.parametrize("action", ["claim_start", "claim_result", "claim_cancel"])
+async def test_dispatch_lease_uses_database_clock(
+    sessions: async_sessionmaker[AsyncSession], action: str
+) -> None:
+    _, _, run_id, _ = await seed(sessions, action)
+    async with sessions.begin() as session:
+        before = await session.scalar(select(func.clock_timestamp()))
+        assert isinstance(before, datetime)
+        with patch("src.core.db.repositories.dispatch.datetime") as slow:
+            slow.now.return_value = before - timedelta(seconds=20)
+            claim = await getattr(DispatchRepository(session), action)()
+            assert claim is not None
+    async with sessions.begin() as session:
+        after = await session.scalar(select(func.clock_timestamp()))
+        assert isinstance(after, datetime)
+        with patch("src.core.db.repositories.dispatch.datetime") as fast:
+            fast.now.return_value = after + timedelta(seconds=20)
+            repository = DispatchRepository(session)
+            assert await getattr(repository, action)() is None
+            delay = await repository.next_delay()
+            assert delay is not None and 0 < delay <= 30
+        run = await session.get(Investigation, run_id)
+        assert run is not None and run.lease_token == claim.lease_token
+        assert run.lease_until is not None
+        assert before <= run.lease_until - timedelta(seconds=30) <= after

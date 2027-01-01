@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: incidents
+spec:
+  selector: {app: incidents}
+  ports:
+    - {name: http, port: 8006, targetPort: http}

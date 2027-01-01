@@ -5,7 +5,8 @@ import httpx
 import pytest
 from aiip_kit.access.model import Principal
 from aiip_kit.errors import PermissionDeniedError
-from sqlalchemy.exc import SQLAlchemyError
+from asyncpg.exceptions import DivisionByZeroError, LockNotAvailableError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from src.api.auth import BrowserAuth
@@ -116,16 +117,30 @@ async def test_conflicts_and_validation_follow_the_same_envelope(
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-ERR-003")
 @pytest.mark.parametrize("incoming_id", [None, "client-request-42"])
-@pytest.mark.parametrize("exception_type", [RuntimeError, ValueError, SQLAlchemyError, PoolTimeout])
+@pytest.mark.parametrize(
+    ("failure", "busy"),
+    [
+        (RuntimeError("internal diagnostic"), False),
+        (ValueError("internal diagnostic"), False),
+        (SQLAlchemyError("internal diagnostic"), False),
+        (PoolTimeout("internal diagnostic"), True),
+        (DBAPIError("INSERT", None, LockNotAvailableError("internal diagnostic")), True),
+        (DBAPIError("SELECT", None, DivisionByZeroError()), False),
+        (DBAPIError(None, None, LockNotAvailableError()), False),
+        (DBAPIError("INSERT", None, LockNotAvailableError(), connection_invalidated=True), False),
+        (DBAPIError("SELECT FOR UPDATE NOWAIT", None, LockNotAvailableError()), False),
+    ],
+)
 async def test_unexpected_error_keeps_request_id(
     incoming_id: str | None,
-    exception_type: type[Exception],
+    failure: Exception,
+    busy: bool,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     principal = Principal(user_id=uuid4(), session_id=uuid4())
     incidents = Mock(spec=IncidentService)
-    incidents.get = AsyncMock(side_effect=exception_type("internal diagnostic"))
+    incidents.get = AsyncMock(side_effect=failure)
 
     async def authenticate(token: str | None) -> Principal:
         return principal
@@ -138,7 +153,6 @@ async def test_unexpected_error_keeps_request_id(
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get(f"/api/v1/incidents/{uuid4()}", headers=headers)
 
-    busy = exception_type is PoolTimeout
     assert response.status_code == (503 if busy else 500)
     request_id = response.headers["X-Request-ID"]
     assert response.headers.get_list("X-Request-ID") == [request_id]
@@ -155,7 +169,7 @@ async def test_unexpected_error_keeps_request_id(
     }
     (error_log,) = caplog.records
     assert error_log.__dict__["request_id"] == request_id
-    if issubclass(exception_type, SQLAlchemyError):
-        assert exception_type.__name__ in error_log.getMessage()
+    assert "internal diagnostic" not in caplog.text
+    if isinstance(failure, SQLAlchemyError):
+        assert type(failure).__name__ in error_log.getMessage()
         assert error_log.__dict__["event"] == "http.database_error"
-        assert "internal diagnostic" not in caplog.text

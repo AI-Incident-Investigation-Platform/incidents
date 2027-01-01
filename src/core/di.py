@@ -16,6 +16,7 @@ from aiip_kit.service_auth.provider import AuthServiceTokenProvider
 from aiip_kit.service_auth.verifier import JwtServiceTokenVerifier
 from dishka import Provider, Scope, provide
 from redis.asyncio import Redis
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -31,6 +32,7 @@ from src.api.reports.service import ReportService
 from src.core.ai.callbacks import CallbackService
 from src.core.ai.client import HttpAiClient
 from src.core.config import cfg
+from src.core.db.connection import check_connection, connect
 from src.core.db.models import outbox
 from src.core.db.uow import UnitOfWork
 from src.core.projects.catalog import ProjectsCatalog
@@ -74,6 +76,8 @@ class IncidentsProvider(Provider):
                 pool_timeout=cfg.database.pool_timeout,
             )
             cleanup.push_async_callback(engine.dispose)
+            event.listen(engine.sync_engine, "do_connect", connect)
+            event.listen(engine.sync_engine, "checkout", check_connection)
             redis = Redis.from_url(cfg.cache.url, decode_responses=True)
             cleanup.push_async_callback(redis.aclose)
             http = httpx.AsyncClient(timeout=cfg.service.http_timeout)

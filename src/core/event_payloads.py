@@ -1,4 +1,4 @@
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 from aiip_kit.messaging.message import MessageV1
 from aiip_kit.messaging.topology import Destination, live_investigation
@@ -14,16 +14,18 @@ from src.core.db.uow import UnitOfWork
 _incident_adapter = TypeAdapter(IncidentDetailsDTO)
 
 
-async def incident_payload(repo: IncidentRepository, incident: Incident) -> dict:
-    return _incident_adapter.dump_python(await repo.details(incident), mode="json")
+async def incident_payload(
+    repo: IncidentRepository, incident: Incident, service_ids: list[UUID] | None = None
+) -> dict:
+    return _incident_adapter.dump_python(await repo.details(incident, service_ids), mode="json")
 
 
-def investigation_details(run: Investigation, incident: Incident) -> InvestigationDetailsDTO:
+def investigation_details(run: Investigation, environment_id: UUID) -> InvestigationDetailsDTO:
     return InvestigationDetailsDTO(
         id=run.id,
         incident_id=run.incident_id,
         project_id=run.project_id,
-        environment_id=incident.environment_id,
+        environment_id=environment_id,
         status=run.status,
         created_at=run.created_at,
         started_at=run.started_at,

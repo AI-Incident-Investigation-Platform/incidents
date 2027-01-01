@@ -128,7 +128,7 @@ def test_pipeline_failure_stops_deployment(
     (tools / "config.toml").write_text("test-only\n")
     (tools / ".image-tag").write_text("aiip-incidents:test\n")
     (tools / "k8s").mkdir()
-    (tools / "k8s" / "incidents.yaml").write_text("image: aiip-incidents:dev\n")
+    (tools / "k8s" / "deployment.yaml").write_text("image: aiip-incidents:dev\n")
     monkeypatch.setenv(failure, "42")
     result = subprocess.run(
         ["make", "-f", str(ROOT / "Makefile"), target],

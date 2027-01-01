@@ -6,13 +6,13 @@ from uuid import uuid7
 import pytest
 from aiip_kit.access.checker import FakeAccessChecker
 from aiip_kit.access.model import Principal
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.api.incidents.dto import CreateIncidentDTO
 from src.api.investigations.service import InvestigationService
 from src.core.ai.client import FakeAiClient
-from src.core.ai.schemas import InvestigationEventIn
+from src.core.ai.schemas import AIResultIn, InvestigationEventIn
 from src.core.db.models import Incident, InvestigationResult, outbox
 from src.core.db.repositories.investigation import InvestigationRepository
 from src.core.db.uow import UnitOfWork
@@ -67,7 +67,15 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                     uow = UnitOfWork(uow_session)
                     worker = DispatchWorker(uow, ai, callback_service(uow))
                     assert await uow.dispatch.next_delay() == 0
+                    reads: list[str] = []
+
+                    def capture(*args: object) -> None:
+                        if str(args[2]).startswith("SELECT"):
+                            reads.append(str(args[2]))
+
+                    event.listen(connection.sync_connection, "before_cursor_execute", capture)
                     assert await worker.run_once()
+                    start_reads = reads.copy()
                     retry = await uow.dispatch.next_delay()
                     assert retry is not None and 0 < retry <= 5
                     async with sessions.begin() as session:
@@ -98,7 +106,21 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                         "evidence": [],
                         "timeline": [],
                     }
+                    reads.clear()
                     assert await worker.run_once()
+                    result_reads = reads.copy()
+                    async with sessions() as session:
+                        version = await session.scalar(
+                            select(Incident.version).where(Incident.id == incident.id)
+                        )
+                        assert version is not None
+                    reads.clear()
+                    duplicate = AIResultIn.model_validate(ai.results[run.id]).to_dto()
+                    assert (await callback_service(uow).result(duplicate)).deduplicated
+                    event.remove(connection.sync_connection, "before_cursor_execute", capture)
+                    assert sum("investigations.snapshot" in q for q in start_reads) == 1
+                    assert sum("investigations.snapshot" in q for q in result_reads) <= 2
+                    assert not any("investigation_results.payload" in q for q in reads)
                     assert not await worker.run_once()
                     assert await uow.dispatch.next_delay() is None
                 async with sessions() as session:
@@ -106,6 +128,14 @@ async def test_lost_start_response_uses_readback_before_retry() -> None:
                     current = await session.get(Incident, incident.id)
                     assert result is not None and result.status == "inconclusive"
                     assert current is not None and current.status == "awaiting_review"
+                    assert current.version == version
+                    finished = await session.scalars(
+                        select(outbox.c.body["data"]["investigation_id"].astext).where(
+                            outbox.c.body["type"].astext == "investigation.finished",
+                            outbox.c.body["data"]["investigation_id"].astext == str(run.id),
+                        )
+                    )
+                    assert finished.all() == [str(run.id)]
             finally:
                 await transaction.rollback()
     finally:

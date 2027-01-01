@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 from datetime import UTC, datetime
 from urllib.parse import urlparse
@@ -81,6 +83,7 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                 ) as client:
                     created = await client.post(
                         "/api/v1/incidents",
+                        headers={"Idempotency-Key": str(uuid7())},
                         json={
                             "title": "Ошибка API",
                             "project_id": str(project_id),
@@ -101,6 +104,13 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                     assert changed.json()["version"] == 2
                     assert changed.json()["description"] == "проверено"
                     assert changed.json()["service_ids"] == [str(service_id)]
+                    replay = await client.post(
+                        "/api/v1/incidents",
+                        headers={"Idempotency-Key": created.request.headers["Idempotency-Key"]},
+                        json=json.loads(created.request.content),
+                    )
+                    assert replay.status_code == 201
+                    assert replay.json() == created.json()
                     no_op = await client.patch(
                         f"/api/v1/incidents/{incident_id}",
                         headers={"If-Match": "2"},
@@ -156,6 +166,16 @@ async def test_manual_incident_create_patch_and_resolve(monkeypatch: pytest.Monk
                         params={"project_id": str(project_id), "service_id": str(uuid7())},
                     )
                     assert misses.json()["items"] == []
+                    for sort in ("severity", "detected_at_desc"):
+                        parts = [datetime.now(UTC).isoformat(), 42]
+                        if sort == "severity":
+                            parts.insert(0, 1)
+                        cursor = base64.urlsafe_b64encode(json.dumps(parts).encode()).decode()
+                        bad = await client.get(
+                            "/api/v1/incidents",
+                            params={"project_id": str(project_id), "sort": sort, "cursor": cursor},
+                        )
+                        assert bad.status_code == 422
                     async with sessions() as session:
                         messages = (
                             await session.execute(select(outbox.c.body, outbox.c.destination))

@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from time import perf_counter
 from uuid import uuid4
 
@@ -9,6 +11,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from src.core.metrics import HTTP_ACTIVE, HTTP_DURATION, HTTP_REQUESTS
 
 REQUEST_ID_HEADER = "x-request-id"
+log = logging.getLogger(__name__)
 
 
 def problem(
@@ -81,22 +84,39 @@ class MetricsMiddleware:
         if method not in {"GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"}:
             method = "OTHER"
         active = HTTP_ACTIVE.labels(method)
-        status = 500
+        status: int | None = None
+        missing_status = "500"
         started = perf_counter()
 
         async def observe(message: Message) -> None:
             nonlocal status
+            await send(message)
             if message["type"] == "http.response.start":
                 status = message["status"]
-            await send(message)
 
         active.inc()
         try:
             await self._app(scope, receive, observe)
+        except asyncio.CancelledError:
+            missing_status = "cancelled"
+            log.warning(
+                "HTTP-запрос отменён, отправленный статус: %s",
+                status,
+                extra={
+                    "event": "http.cancelled",
+                    "request_id": scope.get("state", {}).get("request_id"),
+                    "status_code": status,
+                },
+            )
+            raise
+        except Exception:
+            scope.setdefault("state", {})["sent_status"] = status
+            raise
         finally:
             active.dec()
             path = getattr(scope.get("route"), "path", None) or "unmatched"
-            HTTP_REQUESTS.labels(method, path, str(status)).inc()
+            label = str(status) if status is not None else missing_status
+            HTTP_REQUESTS.labels(method, path, label).inc()
             HTTP_DURATION.labels(method, path).observe(perf_counter() - started)
 
 

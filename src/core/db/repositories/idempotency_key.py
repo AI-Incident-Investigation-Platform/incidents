@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy.dialects.postgresql import insert
@@ -10,6 +10,11 @@ from src.core.db.repositories.base import BaseRepository
 class IdempotencyKeyRepository(BaseRepository[IdempotencyKey]):
     model = IdempotencyKey
 
+    async def find(
+        self, project_id: UUID, actor_id: UUID, operation: str, key: str
+    ) -> IdempotencyKey | None:
+        return await self.session.get(IdempotencyKey, (project_id, actor_id, operation, key))
+
     async def reserve(
         self, project_id: UUID, actor_id: UUID, operation: str, key: str, request_hash: str
     ) -> tuple[IdempotencyKey, bool]:
@@ -19,7 +24,8 @@ class IdempotencyKeyRepository(BaseRepository[IdempotencyKey]):
             "operation": operation,
             "key": key,
             "request_hash": request_hash,
-            "expires_at": datetime.now(UTC) + timedelta(hours=24),
+            # Обязательная колонка старой схемы. Ключ удаляет только cleanup проекта.
+            "expires_at": datetime.max.replace(tzinfo=UTC),
         }
         inserted = await self.session.scalar(
             insert(IdempotencyKey)
@@ -27,6 +33,6 @@ class IdempotencyKeyRepository(BaseRepository[IdempotencyKey]):
             .on_conflict_do_nothing()
             .returning(IdempotencyKey.key)
         )
-        row = await self.session.get(IdempotencyKey, (project_id, actor_id, operation, key))
+        row = await self.find(project_id, actor_id, operation, key)
         assert row is not None
         return row, inserted is not None

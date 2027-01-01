@@ -1,8 +1,11 @@
 """Служебные маршруты: ответ процесса и готовность принимать запросы."""
 
+from aiip_kit.errors import DependencyUnavailableError
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeout
 from sqlalchemy import text
 
 from src.core.di import Resources
@@ -28,5 +31,9 @@ async def ready(request: Request) -> JSONResponse:
     resources: Resources = await state.dishka_container.get(Resources)
     async with resources.engine.connect() as connection:
         await connection.execute(text("SELECT 1"))
-    await resources.redis.ping()
+    try:
+        if not await resources.redis.ping():
+            raise DependencyUnavailableError("Dragonfly")
+    except (RedisConnectionError, RedisTimeout) as exc:
+        raise DependencyUnavailableError("Dragonfly") from exc
     return JSONResponse({"status": "ok"})

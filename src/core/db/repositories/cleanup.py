@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from sqlalchemy import func, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,11 +33,9 @@ TABLE_FILTERS = (
         "JOIN investigations i ON t.investigation_id = i.id WHERE i.project_id = :project_id",
     ),
     ("reviews", "JOIN incidents i ON t.incident_id = i.id WHERE i.project_id = :project_id"),
-    (
-        "investigations",
-        "WHERE t.project_id = :project_id AND NOT EXISTS "
-        "(SELECT 1 FROM investigations child WHERE child.parent_investigation_id = t.id)",
-    ),
+    # Retry получает номер больше родителя. Все потомки попадут в ту же
+    # или более раннюю порцию, а PostgreSQL проверяет FK в конце DELETE.
+    ("investigations", "WHERE t.project_id = :project_id ORDER BY t.attempt DESC"),
     (
         "incident_changes",
         "JOIN incidents i ON t.incident_id = i.id WHERE i.project_id = :project_id",
@@ -90,6 +88,15 @@ class CleanupRepository:
         # Повторы одной команды могут продолжать cleanup одновременно.
         # Блокировка до SELECT даёт каждой порции свежий снимок после соседа.
         await ProjectTombstoneRepository(self.session).lock_project(project_id)
+        if table == "outbox":
+            # Каждая порция до захвата строк исключает purge_delivered, но не другие проекты.
+            await self.session.execute(
+                select(
+                    func.pg_advisory_xact_lock_shared(
+                        func.hashtext("aiip_kit.outbox.purge"), func.hashtext(table)
+                    )
+                )
+            )
         statement = text(
             f"DELETE FROM {table} WHERE ctid IN ("
             f"SELECT t.ctid FROM {table} AS t {predicate} LIMIT :limit)"

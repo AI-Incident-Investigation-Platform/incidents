@@ -1,4 +1,10 @@
 [[scenario]]
+id = "INC-IDEM-001"
+title = "Повтор ручного создания после гонки и потери ответа сохраняет номер и события до удаления проекта"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
 id = "INC-AUTH-001"
 title = "Чтение инцидента и истории использует куку и не принимает один Bearer"
 layer = "unit"
@@ -9,6 +15,24 @@ id = "INC-AUTH-002"
 title = "Изменяющие запросы не проходят без разрешённого Origin"
 layer = "unit"
 domain = "auth"
+
+[[scenario]]
+id = "INC-DB-009"
+title = "Проверки доступа, статуса и повторы команд не загружают описание и снимок попытки"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-DB-008"
+title = "Пул заменяет закрытое соединение до выдачи и повторно использует замену"
+layer = "integration"
+domain = "database"
+
+[[scenario]]
+id = "INC-DB-007"
+title = "Отказ открытия PostgreSQL означает недоступность зависимости и повтор обработки алерта"
+layer = "unit"
+domain = "app"
 
 [[scenario]]
 id = "INC-DB-006"
@@ -251,6 +275,12 @@ layer = "integration"
 domain = "ai"
 
 [[scenario]]
+id = "INC-DEL-005"
+title = "Чтение при удалении проекта возвращает согласованный снимок или отсутствие объекта"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
 id = "INC-DEL-001"
 title = "Удаление проекта очищает данные и сохраняет подтверждение при повторе"
 layer = "integration"
@@ -259,6 +289,12 @@ domain = "cleanup"
 [[scenario]]
 id = "INC-CLN-001"
 title = "Cleanup удаляет цепочку из 501 Retry, сохраняя чужой проект и один ответ"
+layer = "integration"
+domain = "cleanup"
+
+[[scenario]]
+id = "INC-CLN-005"
+title = "Каждая порция удаления outbox разделяет блокировку с другими проектами до commit"
 layer = "integration"
 domain = "cleanup"
 
@@ -483,6 +519,12 @@ layer = "unit"
 domain = "reviews"
 
 [[scenario]]
+id = "INC-REV-008"
+title = "Review различает незавершённую попытку и попытку другого инцидента"
+layer = "integration"
+domain = "reviews"
+
+[[scenario]]
 id = "INC-REV-007"
 title = "Проверка Review находит запись только в проекте родительского инцидента"
 layer = "integration"
@@ -513,6 +555,24 @@ layer = "integration"
 domain = "incidents"
 
 [[scenario]]
+id = "INC-AI-014"
+title = "Сдвиг часов реплики не сокращает срок захвата задания dispatch"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-AI-013"
+title = "Если другой проект занял event_id после проверки, callback возвращает конфликт без побочных эффектов"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
+id = "INC-MAN-009"
+title = "Карточка и связи сервисов читаются одним запросом независимо от числа связей"
+layer = "integration"
+domain = "incidents"
+
+[[scenario]]
 id = "INC-MAN-008"
 title = "Create принимает собственные окружение и сервисы проекта"
 layer = "integration"
@@ -532,9 +592,21 @@ domain = "errors"
 
 [[scenario]]
 id = "INC-ERR-003"
-title = "Ответ 500 сохраняет входящий или созданный X-Request-ID в заголовке и теле"
+title = "500 и 503 при занятости пула или ожидании блокировки сохраняют X-Request-ID"
 layer = "unit"
 domain = "errors"
+
+[[scenario]]
+id = "INC-RUN-012"
+title = "После таймаута Dragonfly готовность возвращает 503 и восстанавливается"
+layer = "unit"
+domain = "runtime"
+
+[[scenario]]
+id = "INC-RUN-013"
+title = "Отмена запроса сохраняет отправленный статус и не создаёт ложный 500"
+layer = "unit"
+domain = "runtime"
 
 [[scenario]]
 id = "INC-RUN-011"

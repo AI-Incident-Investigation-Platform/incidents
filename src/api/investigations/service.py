@@ -32,18 +32,16 @@ class InvestigationService:
         self._access = access
 
     async def _incident_project(self, incident_id: UUID) -> UUID:
-        incident = await self.uow.incidents.get(incident_id)
-        if incident is None:
+        project_id = await self.uow.incidents.project_id(incident_id)
+        if project_id is None:
             raise IncidentNotFound
-        project_id = incident.project_id
         await self.uow.rollback()
         return project_id
 
     async def _investigation_project(self, investigation_id: UUID) -> UUID:
-        run = await self.uow.investigations.get(investigation_id)
-        if run is None:
+        project_id = await self.uow.investigations.project_id(investigation_id)
+        if project_id is None:
             raise InvestigationNotFound
-        project_id = run.project_id
         await self.uow.rollback()
         return project_id
 
@@ -53,12 +51,13 @@ class InvestigationService:
         grant: ProjectGrant,
         actor_id: UUID,
         causation_id: UUID | None = None,
+        service_ids: list[UUID] | None = None,
     ) -> None:
         changed = MessageV1.event(
             "incident.updated",
             "incidents",
             {
-                "incident": await incident_payload(self.uow.incidents, incident),
+                "incident": await incident_payload(self.uow.incidents, incident, service_ids),
                 "changed": ["status"],
             },
             aggregate_type="incident",
@@ -83,8 +82,8 @@ class InvestigationService:
         context_note: str | None,
         parent_id: UUID | None,
     ) -> Investigation:
-        history = await self.uow.investigations.history(incident.id)
-        attempt = next_attempt([(item.status, item.attempt) for item in history])
+        latest, active = await self.uow.investigations.attempts(incident.id)
+        attempt = next_attempt(latest, active=active)
         budget = ExecutionBudget()
         now = datetime.now(UTC)
         run = Investigation(
@@ -110,7 +109,7 @@ class InvestigationService:
         )
         self.uow.investigations.add(run)
         await self.uow.flush()
-        services = await self.uow.incidents.services(incident.id)
+        service_ids = [item.service_id for item in await self.uow.incidents.services(incident.id)]
         run.snapshot = {
             **run.snapshot,
             "start_request": StartRequestDTO(
@@ -118,7 +117,7 @@ class InvestigationService:
                 incident_id=incident.id,
                 project_id=incident.project_id,
                 environment_id=incident.environment_id,
-                service_ids=tuple(item.service_id for item in services),
+                service_ids=tuple(service_ids),
                 detected_at=incident.detected_at,
                 alert_summary=incident.title,
                 budget=budget.to_dto(),
@@ -136,7 +135,7 @@ class InvestigationService:
             f"Попытка {attempt}",
             investigation_id=run.id,
         )
-        await self._publish_incident_updated(incident, grant, actor_id)
+        await self._publish_incident_updated(incident, grant, actor_id, service_ids=service_ids)
         return run
 
     async def start(
@@ -157,11 +156,10 @@ class InvestigationService:
         if not fresh:
             if row.response is None:
                 raise InvestigationConflict("Незавершённый повтор запроса")
-            existing = await self.uow.investigations.get(UUID(row.response["investigation_id"]))
-            assert existing is not None
-            incident = await self.uow.incidents.get(incident_id)
-            assert incident is not None
-            response = investigation_details(existing, incident)
+            details = await self.uow.investigations.details(UUID(row.response["investigation_id"]))
+            if details is None:
+                raise InvestigationNotFound
+            response = investigation_details(*details)
             await self.uow.commit()
             return response
         incident = await self.uow.incidents.get(incident_id, lock=True)
@@ -178,19 +176,17 @@ class InvestigationService:
         )
         row.response = {"investigation_id": str(run.id)}
         await self.uow.flush()
-        response = investigation_details(run, incident)
+        response = investigation_details(run, incident.environment_id)
         await self.uow.commit()
         return response
 
     async def get(self, principal: Principal, investigation_id: UUID) -> InvestigationDetailsDTO:
         project_id = await self._investigation_project(investigation_id)
         await self._access.require(principal, project_id, "project.read")
-        run = await self.uow.investigations.get(investigation_id)
-        if run is None:
+        details = await self.uow.investigations.details(investigation_id)
+        if details is None:
             raise InvestigationNotFound
-        incident = await self.uow.incidents.get(run.incident_id)
-        assert incident is not None
-        return investigation_details(run, incident)
+        return investigation_details(*details)
 
     async def list_for_incident(
         self, principal: Principal, incident_id: UUID
@@ -198,10 +194,13 @@ class InvestigationService:
         await self._access.require(
             principal, await self._incident_project(incident_id), "project.read"
         )
-        incident = await self.uow.incidents.get(incident_id)
-        assert incident is not None
+        environment_id = await self.uow.incidents.environment_id(incident_id)
+        if environment_id is None:
+            raise IncidentNotFound
         runs = await self.uow.investigations.history(incident_id)
-        return InvestigationsPageDTO(items=[investigation_details(run, incident) for run in runs])
+        return InvestigationsPageDTO(
+            items=[investigation_details(run, environment_id) for run in runs]
+        )
 
     async def list_for_project(
         self,
@@ -218,6 +217,8 @@ class InvestigationService:
             try:
                 value = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
                 timestamp, run_id = json.loads(value)
+                if not isinstance(run_id, str):
+                    raise ValueError
                 before = (datetime.fromisoformat(timestamp), UUID(run_id))
             except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
                 raise InvalidRequestError("Неверный cursor") from exc
@@ -226,28 +227,24 @@ class InvestigationService:
         )
         has_more = len(runs) > limit
         runs = runs[:limit]
-        incidents = {run.incident_id: await self.uow.incidents.get(run.incident_id) for run in runs}
-        items = []
-        for run in runs:
-            incident = incidents[run.incident_id]
-            assert incident is not None
-            items.append(investigation_details(run, incident))
+        items = [investigation_details(run, environment_id) for run, environment_id in runs]
         next_cursor = None
         if has_more and runs:
-            data = json.dumps([runs[-1].created_at.isoformat(), str(runs[-1].id)])
+            last = runs[-1][0]
+            data = json.dumps([last.created_at.isoformat(), str(last.id)])
             next_cursor = base64.urlsafe_b64encode(data.encode()).decode().rstrip("=")
         return InvestigationsPageDTO(items=items, next_cursor=next_cursor)
 
     async def cancel(self, principal: Principal, investigation_id: UUID) -> CancelAckDTO:
         project_id = await self._investigation_project(investigation_id)
         grant = await self._access.require(principal, project_id, "investigation.run")
-        run = await self.uow.investigations.get(investigation_id)
-        if run is None:
+        incident_id = await self.uow.investigations.incident_id(investigation_id)
+        if incident_id is None:
             raise InvestigationNotFound
         await self.uow.tombstones.require_active(project_id)
-        incident = await self.uow.incidents.get(run.incident_id, lock=True)
+        incident = await self.uow.incidents.get(incident_id, lock=True)
         assert incident is not None
-        run = await self.uow.investigations.get(investigation_id, lock=True)
+        run = await self.uow.investigations.lock_for_cancel(investigation_id)
         assert run is not None
         if run.status in {"pending", "running"} and run.cancel_requested_at is None:
             now = datetime.now(UTC)
@@ -307,8 +304,8 @@ class InvestigationService:
         if not key or len(key) > 200:
             raise InvalidRequestError("Нужен Idempotency-Key длиной до 200 символов")
         digest = _request_hash(investigation_id)
-        parent = await self.uow.investigations.get(investigation_id)
-        if parent is None:
+        incident_id = await self.uow.investigations.incident_id(investigation_id)
+        if incident_id is None:
             raise InvestigationNotFound
         await self.uow.tombstones.require_active(project_id)
         row, fresh = await self.uow.idempotency_keys.reserve(
@@ -316,17 +313,19 @@ class InvestigationService:
         )
         if row.request_hash != digest:
             raise IdempotencyConflict
-        incident = await self.uow.incidents.get(parent.incident_id, lock=True)
-        assert incident is not None
         if not fresh:
+            environment_id = await self.uow.incidents.environment_id(incident_id, lock=True)
+            assert environment_id is not None
             if row.response is None:
                 raise InvestigationConflict("Незавершённый повтор запроса")
-            existing = await self.uow.investigations.get(UUID(row.response["investigation_id"]))
+            existing = await self.uow.investigations.summary(UUID(row.response["investigation_id"]))
             assert existing is not None
-            response = investigation_details(existing, incident)
+            response = investigation_details(existing, environment_id)
             await self.uow.commit()
             return response
-        parent = await self.uow.investigations.get(investigation_id, lock=True)
+        incident = await self.uow.incidents.get(incident_id, lock=True)
+        assert incident is not None
+        parent = await self.uow.investigations.lock_for_retry(investigation_id)
         if parent is None:
             raise InvestigationNotFound
         if not retry_allowed(parent.status):
@@ -342,6 +341,6 @@ class InvestigationService:
         )
         row.response = {"investigation_id": str(run.id)}
         await self.uow.flush()
-        response = investigation_details(run, incident)
+        response = investigation_details(run, incident.environment_id)
         await self.uow.commit()
         return response

@@ -12,7 +12,7 @@ from sqlalchemy import func, insert, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.core.db.models import Evidence, Incident, Investigation, ProjectTombstone, inbox, outbox
-from src.core.db.repositories.cleanup import CleanupRepository
+from src.core.db.repositories.cleanup import TABLE_FILTERS, CleanupRepository
 from tests.support.projects import handle_cleanup
 
 
@@ -82,14 +82,45 @@ def deleting(project_id: UUID) -> MessageV1:
 @pytest.mark.asyncio
 @pytest.mark.case(id="INC-CLN-001")
 async def test_cleanup_retry_chain_and_project_isolation(
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    batches: list[int] = []
+    original = CleanupRepository.delete_batch
+    interrupted = False
+
+    async def capture(
+        self: CleanupRepository, table: str, predicate: str, project_id: UUID, limit: int = 500
+    ) -> int:
+        nonlocal interrupted
+        if table == "investigations" and batches and not interrupted:
+            interrupted = True
+            raise asyncio.CancelledError
+        deleted = await original(self, table, predicate, project_id, limit)
+        if table == "investigations":
+            batches.append(deleted)
+        return deleted
+
+    monkeypatch.setattr(CleanupRepository, "delete_batch", capture)
     project_id, other_id = uuid7(), uuid7()
     await seed_project(sessions, project_id, attempts=501)
     other_incident = await seed_project(sessions, other_id)
     message = deleting(project_id)
-    await asyncio.wait_for(handle_cleanup(sessions, message, 1), timeout=60)
-    await handle_cleanup(sessions, message, 2)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(handle_cleanup(sessions, message, 1), timeout=60)
+    assert batches == [500]
+    async with sessions() as session:
+        remaining = select(Investigation.attempt).where(Investigation.project_id == project_id)
+        assert (await session.scalars(remaining)).all() == [1]
+        assert await session.get(Incident, other_incident) is not None
+        assert await session.get(ProjectTombstone, project_id) is not None
+        assert (await session.scalars(select(inbox.c.handler))).all() == [
+            "project.deleting.reservation"
+        ]
+        assert await session.scalar(select(func.count()).select_from(outbox)) == 0
+
+    await asyncio.wait_for(handle_cleanup(sessions, message, 2), timeout=60)
+    await handle_cleanup(sessions, message, 3)
+    assert batches == [500, 1, 0]
 
     async with sessions() as session:
         assert await session.scalar(select(Incident.id)) == other_incident
@@ -108,6 +139,35 @@ async def test_cleanup_retry_chain_and_project_isolation(
             )
             == 1
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-CLN-005")
+async def test_outbox_cleanup_shares_purge_lock(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    project_id = uuid7()
+    predicate = dict(TABLE_FILTERS)["outbox"]
+    key = "hashtext('aiip_kit.outbox.purge'), hashtext('outbox')"
+    exclusive = text(f"SELECT pg_try_advisory_xact_lock({key})")
+    shared = text(f"SELECT pg_try_advisory_xact_lock_shared({key})")
+    async with sessions() as cleanup, sessions() as observer:
+        await cleanup.execute(
+            insert(outbox).values(
+                message_id=uuid7(),
+                destination={},
+                body={"project_id": str(project_id), "type": "incident.created"},
+            )
+        )
+        repository = CleanupRepository(cleanup)
+        for expected in (1, 0):
+            assert await repository.delete_batch("outbox", predicate, project_id) == expected
+            assert await observer.scalar(exclusive) is False
+            assert await observer.scalar(shared) is True
+            await observer.rollback()
+            await cleanup.commit()
+            assert await observer.scalar(exclusive) is True
+            await observer.rollback()
 
 
 @pytest.mark.asyncio
