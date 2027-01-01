@@ -567,6 +567,30 @@ layer = "integration"
 domain = "incidents"
 
 [[scenario]]
+id = "INC-AI-015"
+title = "Start передаёт окно в UTC, а клиент сверяет ответы запуска, статуса, отмены и результата"
+layer = "unit"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-016"
+title = "Клиент различает занятость, отсутствие итога и недостоверные ответы AI"
+layer = "unit"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-017"
+title = "Прогресс учитывает только целые счётчики и поддерживает прежнее поле current_step"
+layer = "unit"
+domain = "ai"
+
+[[scenario]]
+id = "INC-AI-018"
+title = "Перестановка и повтор событий не удваивают вызовы инструментов и не откатывают шаг"
+layer = "integration"
+domain = "ai"
+
+[[scenario]]
 id = "INC-MAN-009"
 title = "Карточка и связи сервисов читаются одним запросом независимо от числа связей"
 layer = "integration"

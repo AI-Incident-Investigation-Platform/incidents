@@ -54,6 +54,15 @@ class InvestigationEventRepository(BaseRepository[InvestigationEvent]):
             options=[load_only(InvestigationEvent.sequence)],
         )
 
+    async def started_tools(self, investigation_id: UUID) -> int:
+        count = await self.session.scalar(
+            select(func.count()).where(
+                InvestigationEvent.investigation_id == investigation_id,
+                InvestigationEvent.kind == "tool.started",
+            )
+        )
+        return count or 0
+
     async def next_sequence(self, investigation_id: UUID) -> int:
         last = await self.session.scalar(
             select(func.max(InvestigationEvent.sequence)).where(

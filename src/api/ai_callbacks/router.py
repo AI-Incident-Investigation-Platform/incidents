@@ -14,6 +14,12 @@ from src.core.ai.callbacks import CallbackService
 from src.core.ai.schemas import AIResultIn, InvestigationEventIn
 
 
+async def _verify_ai(auth: CallbackAuth, authorization: str | None, scope: str) -> None:
+    identity = await auth.verifier.verify(authorization, scope)
+    if identity.service != "ai-backend":
+        raise PermissionDeniedError(scope)
+
+
 def _build_router() -> APIRouter:
     router = APIRouter(prefix="/internal/v1/ai", tags=["AI callbacks"], route_class=DishkaRoute)
 
@@ -24,9 +30,7 @@ def _build_router() -> APIRouter:
         auth: FromDishka[CallbackAuth],
         authorization: Annotated[str | None, Header()] = None,
     ) -> IncidentContext:
-        identity = await auth.verifier.verify(authorization, "incidents.ai.context")
-        if identity.service != "ai-backend":
-            raise PermissionDeniedError("incidents.ai.context")
+        await _verify_ai(auth, authorization, "incidents.ai.context")
         return IncidentContext.model_validate(
             await service.context(incident_id), from_attributes=True
         )
@@ -38,7 +42,7 @@ def _build_router() -> APIRouter:
         auth: FromDishka[CallbackAuth],
         authorization: Annotated[str | None, Header()] = None,
     ) -> CallbackAck:
-        await auth.verifier.verify(authorization, "incidents.ai.events")
+        await _verify_ai(auth, authorization, "incidents.ai.events")
         return CallbackAck.model_validate(await service.event(body.to_dto()), from_attributes=True)
 
     @router.post("/results", status_code=status.HTTP_202_ACCEPTED)
@@ -48,7 +52,7 @@ def _build_router() -> APIRouter:
         auth: FromDishka[CallbackAuth],
         authorization: Annotated[str | None, Header()] = None,
     ) -> CallbackAck:
-        await auth.verifier.verify(authorization, "incidents.ai.results")
+        await _verify_ai(auth, authorization, "incidents.ai.results")
         return CallbackAck.model_validate(await service.result(body.to_dto()), from_attributes=True)
 
     return router

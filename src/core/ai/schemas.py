@@ -40,7 +40,14 @@ class InvestigationEventIn(BaseModel):
     occurred_at: AwareDatetime
     data: dict
 
+    @staticmethod
+    def _counter(value: object) -> int | None:
+        if type(value) is int and 0 <= value < 2**31:
+            return value
+        return None
+
     def to_dto(self) -> InvestigationEventDTO:
+        progress = self.data if self.type == "investigation.progress" else {}
         return InvestigationEventDTO(
             event_id=self.event_id,
             investigation_id=self.investigation_id,
@@ -48,7 +55,8 @@ class InvestigationEventIn(BaseModel):
             sequence=self.sequence,
             type=self.type,
             occurred_at=self.occurred_at,
-            current_step=self.data.get("current_step"),
+            current_step=self._counter(progress.get("step", progress.get("current_step"))),
+            tool_calls_count=self._counter(progress.get("tool_calls_count")),
             payload=self.model_dump(mode="json"),
         )
 
@@ -57,6 +65,8 @@ class SourceLinkIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source_type: Literal[
+        "elasticsearch",
+        "docker",
         "loki",
         "prometheus",
         "tempo",

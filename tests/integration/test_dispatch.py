@@ -298,7 +298,8 @@ async def test_deadline_closes_attempt_and_releases_incident(early_terminal: str
                     assert ai.starts == []
                     sequence = 3 if early_terminal == "investigation.completed" else 2
                     late = progress.model_copy(update={"event_id": uuid7(), "sequence": sequence})
-                    assert not (await callbacks.event(late.to_dto())).accepted
+                    ack = await callbacks.event(late.to_dto())
+                    assert not ack.accepted and ack.deduplicated
                     async with sessions() as session:
                         row = await InvestigationRepository(session).get(run.id)
                         result = await session.get(InvestigationResult, run.id)

@@ -153,6 +153,9 @@ async def test_complete_result_graph_is_persisted_atomically(
 ) -> None:
     payload = result_payload()
     payload["status"] = payload["report"]["outcome"] = status
+    source_type = "elasticsearch" if status == "completed" else "docker"
+    payload["evidence"][0]["source"]["source_type"] = source_type
+    payload["timeline"][0]["source"]["source_type"] = source_type
     engine = create_async_engine(os.environ["AIIP_TEST_DATABASE_URL"])
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     try:
@@ -171,6 +174,16 @@ async def test_complete_result_graph_is_persisted_atomically(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
         ) as client:
+            forbidden = await client.post(
+                "/internal/v1/ai/results",
+                json=payload,
+                headers={
+                    "Authorization": (
+                        "Bearer fake-service-token:other:main-ai-sink:incidents.ai.results"
+                    )
+                },
+            )
+            assert forbidden.status_code == 403
             response = await client.post(
                 "/internal/v1/ai/results",
                 json=payload,
@@ -193,10 +206,82 @@ async def test_complete_result_graph_is_persisted_atomically(
             assert await session.scalar(select(func.count()).select_from(TimelineEntry)) == 2
             evidence = await session.scalar(select(Evidence))
             assert evidence is not None
+            assert evidence.kind == source_type
             assert evidence.data["hypothesis_ids"] == payload["evidence"][0]["hypothesis_ids"]
             result = await session.get(InvestigationResult, run_id)
             assert result is not None
+            assert result.payload["timeline"][0]["source"]["source_type"] == source_type
             assert result.payload["report"]["evidence_ids"] == payload["report"]["evidence_ids"]
             assert await session.scalar(select(func.count()).select_from(outbox)) == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.case(id="INC-AI-018")
+async def test_progress_reordered_across_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = create_async_engine(os.environ["AIIP_TEST_DATABASE_URL"])
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        incident_id, run_id = await seed_result_target(sessions, result_payload())
+        app = app_with_dependencies(
+            monkeypatch,
+            {CallbackAuth: CallbackAuth(FakeServiceTokenVerifier("main-ai-sink"))},
+            sessions=sessions,
+            request_services={CallbackService: lambda uow: callback_service(uow)},
+        )
+        first = {"tool_call_id": str(uuid7()), "tool_name": "search_logs"}
+        second = {"tool_call_id": str(uuid7()), "tool_name": "get_metrics"}
+        events = [
+            ("tool.started", {**first, "input_summary": "logs"}),
+            ("tool.completed", {**first, "duration_ms": 1, "output_summary": "ok"}),
+            ("investigation.progress", {"step": 2, "tool_calls_count": 1, "summary": "ok"}),
+            ("tool.started", {**second, "input_summary": "metrics"}),
+            ("tool.failed", {**second, "error_code": "tool_error", "message": "unavailable"}),
+            ("investigation.progress", {"step": 4, "tool_calls_count": 2, "summary": "partial"}),
+        ]
+        bodies = [
+            {
+                "schema_version": "1.0",
+                "event_id": str(uuid7()),
+                "investigation_id": str(run_id),
+                "incident_id": str(incident_id),
+                "sequence": sequence,
+                "type": kind,
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "data": data,
+            }
+            for sequence, (kind, data) in enumerate(events, 1)
+        ]
+        path = "/internal/v1/ai/events"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={
+                "Authorization": (
+                    "Bearer fake-service-token:ai-backend:main-ai-sink:incidents.ai.events"
+                )
+            },
+        ) as client:
+            forbidden = await client.post(
+                path,
+                json=bodies[0],
+                headers={
+                    "Authorization": (
+                        "Bearer fake-service-token:other:main-ai-sink:incidents.ai.events"
+                    )
+                },
+            )
+            assert forbidden.status_code == 403
+            for index in (5, 0, 1, 3, 4, 2, 0):
+                response = await client.post(path, json=bodies[index])
+                assert response.status_code == 202, response.text
+                assert response.json()["accepted"] or response.json()["deduplicated"]
+            assert response.json() == {"accepted": False, "deduplicated": True}
+        async with sessions() as session:
+            run = await session.get(Investigation, run_id)
+            assert run is not None
+            assert (run.current_step, run.tool_calls_count) == (4, 2)
+            assert await session.scalar(select(func.count()).select_from(InvestigationEvent)) == 6
     finally:
         await engine.dispose()

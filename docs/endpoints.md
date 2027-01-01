@@ -90,8 +90,19 @@ Timeline требует `project.read`. Без `report.read` он выдаёт �
 Остальные внутренние маршруты требуют служебный bearer-токен. Все доступны только
 через кластерный Service; Ingress их не публикует.
 
+У трёх маршрутов `/internal/v1/ai/*` общий клиент `ai-backend`, аудитория
+`main-ai-sink` и отдельные права `incidents.ai.events`, `incidents.ai.results`,
+`incidents.ai.context`. Чужой клиент с подходящим scope получает `403`.
+После commit оба POST возвращают `202`: `accepted=true` для новой записи
+либо `deduplicated=true` для повтора или события, которое уже нельзя
+применить после локального завершения. Конфликт идентификаторов события
+или занятого номера последовательности возвращает `409`.
+
 Callback результата принимает полные RCA, Hypothesis, Evidence,
-TimelineEntry и SourceLink по командному контракту. Проверяются UUID,
+TimelineEntry и SourceLink. В Evidence и TimelineEntry `source_type` также
+принимает `elasticsearch` и `docker` с сохранением исходного значения.
+Расхождения с общими схемами перечислены в [requirements.md](requirements.md#main-ai).
+Проверяются UUID,
 timezone дат, enum, родительские ID, уникальность ID в коллекциях и все
 межартефактные ссылки внутри bundle. `completed` и `inconclusive` требуют
 RCA с совпадающим outcome; для `completed` нужны непустая root_cause и
@@ -101,6 +112,9 @@ RCA с совпадающим outcome; для `completed` нужны непус�
 Заголовки артефактов ограничены 300 символами, тип timeline — 64,
 гипотез не больше трёх. Event callback принимает только контрактный enum
 `type` и целочисленный `sequence >= 1`; `data` остаётся JSON-object.
+Для `investigation.progress` сервис читает `data.step` (прежнее имя —
+`current_step`) и `data.tool_calls_count`. Отрицательные числа, значения
+вне диапазона int32 и значения других типов не меняют счётчики.
 
 ## Служебные маршруты
 

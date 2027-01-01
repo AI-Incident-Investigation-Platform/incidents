@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from src.core.db.dto.incident import IncidentDetailsDTO
@@ -47,6 +47,7 @@ class StartRequestDTO:
     parent_investigation_id: UUID | None
 
     def to_payload(self) -> dict:
+        detected_at = self.detected_at.astimezone(UTC)
         return {
             "schema_version": "1.0",
             "investigation_id": str(self.investigation_id),
@@ -54,10 +55,10 @@ class StartRequestDTO:
             "project_id": str(self.project_id),
             "environment_id": str(self.environment_id),
             "service_ids": [str(value) for value in self.service_ids],
-            "detected_at": self.detected_at.isoformat(),
+            "detected_at": detected_at.isoformat(),
             "window": {
-                "from": (self.detected_at - timedelta(minutes=30)).isoformat(),
-                "to": (self.detected_at + timedelta(minutes=5)).isoformat(),
+                "from": (detected_at - timedelta(minutes=30)).isoformat(),
+                "to": (detected_at + timedelta(minutes=5)).isoformat(),
             },
             "alert_summary": self.alert_summary,
             "budget": asdict(self.budget),
@@ -76,7 +77,8 @@ class InvestigationEventDTO:
     sequence: int
     type: str
     occurred_at: datetime
-    current_step: object
+    current_step: int | None
+    tool_calls_count: int | None
     payload: dict
 
 
