@@ -5,6 +5,11 @@ from uuid import UUID
 import httpx
 
 from src.core.config import cfg
+from src.core.db.enums import TERMINAL_INVESTIGATION_STATUSES
+
+_ACTIVE_STATUSES = frozenset({"pending", "running"})
+_RUN_STATUSES = _ACTIVE_STATUSES | TERMINAL_INVESTIGATION_STATUSES
+_CANCEL_STATUSES = _RUN_STATUSES | {"cancel_requested"}
 
 
 class AiBusy(Exception):
@@ -37,6 +42,21 @@ class HttpAiClient:
         self._url = base_url.rstrip("/")
         self._token = token
 
+    @staticmethod
+    def _run_status(
+        response: httpx.Response, field: str, expected_id: str, allowed: frozenset[str]
+    ) -> str:
+        try:
+            body = response.json()
+            if body[field] != expected_id:
+                raise AiUncertain
+            status = body["status"]
+            if not isinstance(status, str) or status not in allowed:
+                raise AiUncertain
+            return status
+        except (ValueError, KeyError, TypeError) as exc:
+            raise AiUncertain from exc
+
     async def start(self, request: dict) -> str:
         try:
             response = await self._client.post(
@@ -58,15 +78,9 @@ class HttpAiClient:
             raise AiBusy(retry_after)
         if response.status_code != 202:
             raise AiUncertain
-        try:
-            body = response.json()
-            if body["investigation_id"] != request["investigation_id"]:
-                raise ValueError("AI returned another investigation_id")
-            if body["status"] not in {"pending", "running"}:
-                raise ValueError("Invalid AI status")
-            return body["status"]
-        except (ValueError, KeyError, TypeError) as exc:
-            raise AiUncertain from exc
+        return self._run_status(
+            response, "investigation_id", request["investigation_id"], _ACTIVE_STATUSES
+        )
 
     async def readback(self, investigation_id: UUID) -> str | None:
         try:
@@ -81,13 +95,7 @@ class HttpAiClient:
             return None
         if response.status_code != 200:
             raise AiUncertain
-        try:
-            body = response.json()
-            if body["id"] != str(investigation_id):
-                raise ValueError("AI returned another investigation_id")
-            return str(body["status"])
-        except (ValueError, KeyError, TypeError) as exc:
-            raise AiUncertain from exc
+        return self._run_status(response, "id", str(investigation_id), _RUN_STATUSES)
 
     async def cancel(self, investigation_id: UUID) -> None:
         try:
@@ -100,6 +108,7 @@ class HttpAiClient:
             raise AiUncertain from exc
         if response.status_code != 202:
             raise AiUncertain
+        self._run_status(response, "investigation_id", str(investigation_id), _CANCEL_STATUSES)
 
     async def result(self, investigation_id: UUID) -> dict | None:
         try:

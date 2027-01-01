@@ -5,6 +5,34 @@ from src.core.ai.schemas import AIResultIn, InvestigationEventIn
 from tests.support.ai import malformed_result, result_payload
 
 
+@pytest.mark.case(id="INC-AI-017")
+@pytest.mark.parametrize(
+    ("data", "step", "calls"),
+    [
+        ({"step": 3, "tool_calls_count": 2, "summary": "ok"}, 3, 2),
+        ({"current_step": 1}, 1, None),
+        ({"step": True, "tool_calls_count": "3"}, None, None),
+        ({"step": -1, "tool_calls_count": 2**31}, None, None),
+    ],
+)
+def test_progress_counters(data: dict, step: int | None, calls: int | None) -> None:
+    result = result_payload()
+    event = InvestigationEventIn.model_validate(
+        {
+            "schema_version": "1.0",
+            "event_id": result["event_id"],
+            "investigation_id": result["investigation_id"],
+            "incident_id": result["incident_id"],
+            "sequence": 1,
+            "type": "investigation.progress",
+            "occurred_at": result["finished_at"],
+            "data": data,
+        }
+    ).to_dto()
+    assert (event.current_step, event.tool_calls_count) == (step, calls)
+    assert event.payload["data"] == data
+
+
 @pytest.mark.case(id="INC-AI-008")
 @pytest.mark.parametrize("status", ["completed", "inconclusive", "failed", "timed_out", "canceled"])
 def test_result_contract_accepts_complete_artifact_graph(status: str) -> None:

@@ -123,7 +123,7 @@ class CallbackService:
         if is_finished:
             result = await self.uow.results.get(run.id)
             if result is None or result.payload.get("schema_version") != "1.0":
-                response = CallbackAckDTO(accepted=False, deduplicated=False)
+                response = CallbackAckDTO(accepted=False, deduplicated=True)
                 await self.uow.commit()
                 return response
             if body.type in TERMINAL_EVENT_TYPES and body.type != f"investigation.{result.status}":
@@ -152,9 +152,13 @@ class CallbackService:
         if not is_finished and body.type == "investigation.started":
             run.status = "running"
             run.started_at = body.occurred_at
-        if body.type.startswith("tool."):
-            run.tool_calls_count += 1
-        if isinstance(body.current_step, int):
+        if body.type == "tool.started":
+            # Progress мог прийти раньше самого события запуска.
+            started = await self.uow.events.started_tools(run.id)
+            run.tool_calls_count = max(run.tool_calls_count, started)
+        if body.tool_calls_count is not None:
+            run.tool_calls_count = max(run.tool_calls_count, body.tool_calls_count)
+        if body.current_step is not None:
             run.current_step = max(run.current_step, body.current_step)
         if not is_terminal_event or is_finished:
             await self._publish_live_event(run, row)
