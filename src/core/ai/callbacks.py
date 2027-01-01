@@ -52,10 +52,9 @@ class CallbackService:
         self._context_source = context_source
 
     async def context(self, incident_id: UUID) -> IncidentContextDTO:
-        row = await self.uow.incidents.get(incident_id)
-        if row is None:
+        incident = await self.uow.incidents.snapshot(incident_id)
+        if incident is None:
             raise IncidentNotFound
-        incident = await self.uow.incidents.details(row)
         await self.uow.rollback()
         window = ContextWindowDTO(
             start=incident.detected_at - timedelta(minutes=30),
@@ -92,12 +91,12 @@ class CallbackService:
         )
 
     async def _project_id(self, investigation_id: UUID, incident_id: UUID) -> UUID:
-        run = await self.uow.investigations.get(investigation_id)
-        if run is None:
+        owner = await self.uow.investigations.owner(investigation_id)
+        if owner is None:
             raise InvestigationNotFound
-        if run.incident_id != incident_id:
+        project_id, parent_id = owner
+        if parent_id != incident_id:
             raise CallbackConflict("Расследование не относится к инциденту")
-        project_id = run.project_id
         await self.uow.rollback()
         return project_id
 
@@ -148,7 +147,8 @@ class CallbackService:
             payload=body.payload,
             occurred_at=body.occurred_at,
         )
-        self.uow.events.add(row)
+        if not await self.uow.events.insert_callback(row):
+            raise CallbackConflict("event_id уже использован")
         if not is_finished and body.type == "investigation.started":
             run.status = "running"
             run.started_at = body.occurred_at
@@ -188,11 +188,10 @@ class CallbackService:
         run = await self.uow.investigations.get(body.investigation_id, lock=True)
         if run is None:
             raise InvestigationNotFound
-        if await self.uow.results.get(run.id) is not None:
-            response = CallbackAckDTO(accepted=False, deduplicated=True)
-            await self.uow.commit()
-            return response
-        if run.status in TERMINAL_INVESTIGATION_STATUSES:
+        if (
+            run.status in TERMINAL_INVESTIGATION_STATUSES
+            or await self.uow.results.get(run.id) is not None
+        ):
             response = CallbackAckDTO(accepted=False, deduplicated=True)
             await self.uow.commit()
             return response

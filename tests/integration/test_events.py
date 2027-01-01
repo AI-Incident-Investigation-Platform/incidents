@@ -76,6 +76,8 @@ async def test_events_pagination_and_report_permission() -> None:
                     first = await reports.events(principal, run.id, after_sequence=0, limit=2)
                     assert [item["sequence"] for item in first.items] == [1, 2]
                     assert first.next_cursor == "2"
+                    far = await reports.events(principal, run.id, after_sequence=2**64, limit=2)
+                    assert not far.items and far.next_cursor is None
                     second = await reports.events(
                         principal, run.id, after_sequence=int(first.next_cursor), limit=2
                     )

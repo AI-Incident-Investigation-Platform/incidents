@@ -1,13 +1,11 @@
 from src.core.db.enums import TERMINAL_INVESTIGATION_STATUSES
 from src.core.errors import InvestigationConflict
 
-ACTIVE = frozenset({"pending", "running"})
 
-
-def next_attempt(history: list[tuple[str, int]]) -> int:
-    if any(status in ACTIVE for status, _ in history):
+def next_attempt(latest: int, *, active: bool) -> int:
+    if active:
         raise InvestigationConflict("У инцидента уже идёт расследование")
-    return max((attempt for _, attempt in history), default=0) + 1
+    return latest + 1
 
 
 def retry_allowed(status: str) -> bool:

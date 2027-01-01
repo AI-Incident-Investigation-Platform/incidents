@@ -1,19 +1,19 @@
 import os
 from datetime import UTC, datetime
 from urllib.parse import urlparse
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import httpx
 import pytest
 from aiip_kit.access.checker import FakeAccessChecker
 from aiip_kit.access.model import Principal
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.api.auth import BrowserAuth
 from src.api.incidents.service import IncidentService
 from src.api.investigations.service import InvestigationService
-from src.core.db.models import outbox
+from src.core.db.models import Investigation, outbox
 from tests.support.app import app_with_dependencies
 from tests.support.catalog import FakeCatalog
 from tests.support.projects import incident_service
@@ -31,6 +31,7 @@ async def test_start_is_idempotent_and_retry_creates_next_attempt(
         raise RuntimeError("Integration test requires an incidents_test database")
     engine = create_async_engine(url)
     project_id, environment_id, user_id, session_id = (uuid7() for _ in range(4))
+    service_ids = [str(uuid7()), str(uuid7())]
     principal = Principal(user_id=user_id, session_id=session_id)
     access = FakeAccessChecker()
     access.allow(project_id, user_id, "project.read", "incident.manage", "investigation.run")
@@ -70,20 +71,36 @@ async def test_start_is_idempotent_and_retry_creates_next_attempt(
                             "title": "Latency",
                             "project_id": str(project_id),
                             "environment_id": str(environment_id),
-                            "service_ids": [],
+                            "service_ids": service_ids,
                             "severity": "high",
                             "detected_at": datetime.now(UTC).isoformat(),
                         },
                     )
                     assert created.status_code == 201, created.text
                     incident_id = created.json()["id"]
+                    reads: list[str] = []
+
+                    def capture(*args: object) -> None:
+                        if str(args[2]).startswith("SELECT"):
+                            reads.append(str(args[2]))
+
+                    event.listen(connection.sync_connection, "before_cursor_execute", capture)
                     first = await client.post(
                         f"/api/v1/incidents/{incident_id}/investigations",
                         headers={"Idempotency-Key": "start-1"},
                         json={},
                     )
                     assert first.status_code == 202, first.text
+                    event.remove(connection.sync_connection, "before_cursor_execute", capture)
+                    assert sum("FROM incident_services" in query for query in reads) == 1
+                    assert not any("investigations.snapshot" in query for query in reads)
                     first_id = first.json()["id"]
+                    async with sessions() as session:
+                        stored = await session.get(Investigation, UUID(first_id))
+                        assert stored is not None
+                        assert sorted(stored.snapshot["start_request"]["service_ids"]) == sorted(
+                            service_ids
+                        )
                     repeated = await client.post(
                         f"/api/v1/incidents/{incident_id}/investigations",
                         headers={"Idempotency-Key": "start-1"},
@@ -101,13 +118,18 @@ async def test_start_is_idempotent_and_retry_creates_next_attempt(
                     assert canceled.status_code == 202, canceled.text
                     assert canceled.json()["status"] == "canceled"
                     async with sessions() as session:
-                        messages = (await session.execute(select(outbox.c.body))).scalars().all()
-                        assert any(
-                            body["type"] == "investigation.finished"
-                            and body["data"]["investigation_id"] == first_id
-                            and body["data"]["status"] == "canceled"
-                            for body in messages
+                        finished = await session.scalars(
+                            select(outbox.c.body).where(
+                                outbox.c.body["type"].astext == "investigation.finished",
+                                outbox.c.body["data"]["investigation_id"].astext == first_id,
+                            )
                         )
+                        assert finished.one()["data"] == {
+                            "investigation_id": first_id,
+                            "incident_id": incident_id,
+                            "status": "canceled",
+                            "outcome": None,
+                        }
                     retry = await client.post(
                         f"/api/v1/investigations/{first_id}/retry",
                         headers={"Idempotency-Key": "retry-1"},
@@ -115,6 +137,14 @@ async def test_start_is_idempotent_and_retry_creates_next_attempt(
                     assert retry.status_code == 202, retry.text
                     assert retry.json()["attempt"] == 2
                     assert retry.json()["id"] != first_id
+                    reads.clear()
+                    event.listen(connection.sync_connection, "before_cursor_execute", capture)
+                    history = await client.get(f"/api/v1/incidents/{incident_id}/investigations")
+                    event.remove(connection.sync_connection, "before_cursor_execute", capture)
+                    assert [item["attempt"] for item in history.json()["items"]] == [2, 1]
+                    assert len(reads) == 3
+                    excluded = ("lease_until", "incidents.title", "snapshot", "context_note")
+                    assert not any(column in q for q in reads for column in excluded)
                     page = await client.get(
                         "/api/v1/investigations",
                         params={"project_id": str(project_id), "limit": 1},

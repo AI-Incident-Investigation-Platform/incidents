@@ -24,18 +24,16 @@ class ReportService:
         self._access = access
 
     async def _run_project(self, investigation_id: UUID) -> UUID:
-        run = await self.uow.investigations.get(investigation_id)
-        if run is None:
+        project_id = await self.uow.investigations.project_id(investigation_id)
+        if project_id is None:
             raise ReportNotFound
-        project_id = run.project_id
         await self.uow.rollback()
         return project_id
 
     async def _incident_project(self, incident_id: UUID) -> UUID:
-        incident = await self.uow.incidents.get(incident_id)
-        if incident is None:
+        project_id = await self.uow.incidents.project_id(incident_id)
+        if project_id is None:
             raise ReportNotFound
-        project_id = incident.project_id
         await self.uow.rollback()
         return project_id
 
@@ -46,15 +44,12 @@ class ReportService:
         return (await self.internal_report(investigation_id)).report
 
     async def internal_report(self, investigation_id: UUID) -> InternalReportDTO:
-        result = await self.uow.results.get(investigation_id)
-        if result is None or not isinstance(result.payload.get("report"), dict):
+        result = await self.uow.results.report(investigation_id)
+        if result is None:
             raise ReportNotFound
-        run = await self.uow.investigations.get(investigation_id)
-        assert run is not None
-        incident = await self.uow.incidents.get(run.incident_id)
-        assert incident is not None
+        report, incident = result
         return InternalReportDTO(
-            report=result.payload["report"],
+            report=report,
             incident=ReportIncidentDTO(
                 id=str(incident.id),
                 project_id=str(incident.project_id),
@@ -84,9 +79,8 @@ class ReportService:
         await self._access.require(
             principal, await self._run_project(investigation_id), "report.read"
         )
-        result = await self.uow.results.get(investigation_id)
         return ReportPageDTO(
-            items=result.payload.get("hypotheses", []) if result else [],
+            items=await self.uow.results.hypotheses(investigation_id),
             next_cursor=None,
         )
 
@@ -136,6 +130,8 @@ class ReportService:
             try:
                 raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
                 timestamp, alert_id = json.loads(raw)
+                if not isinstance(alert_id, str):
+                    raise ValueError
                 before = datetime.fromisoformat(timestamp), UUID(alert_id)
             except (ValueError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
                 raise InvalidRequestError("Неверный cursor") from exc
