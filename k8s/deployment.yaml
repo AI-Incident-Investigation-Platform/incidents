@@ -4,7 +4,6 @@ metadata:
   name: incidents
   labels: {app: incidents}
 spec:
-  replicas: 1
   selector:
     matchLabels: {app: incidents}
   strategy:
@@ -40,9 +39,13 @@ spec:
           livenessProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 10
+            timeoutSeconds: 3
+          lifecycle:
+            preStop:
+              sleep: {seconds: 5}
           resources:
-            requests: {cpu: 100m, memory: 192Mi}
-            limits: {cpu: 500m, memory: 384Mi}
+            requests: {cpu: 125m, memory: 160Mi}
+            limits: {cpu: 500m, memory: 288Mi}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}

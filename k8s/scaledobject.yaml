@@ -1,0 +1,35 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: incidents
+spec:
+  scaleTargetRef: {name: incidents}
+  minReplicaCount: 1
+  maxReplicaCount: 2
+  pollingInterval: 5
+  fallback: {failureThreshold: 3, replicas: 1}
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp: {stabilizationWindowSeconds: 0}
+        scaleDown: {stabilizationWindowSeconds: 120}
+  triggers:
+    - type: prometheus
+      name: process-cpu
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus.infra:9090
+        query: sum(rate(process_cpu_seconds_total{namespace="apps",app="incidents"}[15s]))
+        threshold: "0.25"
+        ignoreNullValues: "false"
+    - type: prometheus
+      name: active-requests
+      metricType: AverageValue
+      metadata:
+        serverAddress: http://prometheus.infra:9090
+        query: sum(http_requests_active{namespace="apps",app="incidents"}) or (0 * max(up{namespace="apps",app="incidents"} == 1))
+        ignoreNullValues: "false"
+        threshold: "3"
+    - type: cpu
+      metricType: AverageValue
+      metadata: {value: 250m}

@@ -1,5 +1,8 @@
 # HTTP API
 
+При исчерпании бюджета пользователя, проекта или сервиса — `429 rate_limited`
+с `Retry-After` в секундах. При отказе лимитера — `503 dependency_unavailable`.
+
 Текущие маршруты определены в `src/api/*/router.py`. Ответы и поля следует
 сверять с OpenAPI запущенного приложения (`/openapi.json`); продуктовый
 целевой контракт описан в `backend/services/incidents.md`.

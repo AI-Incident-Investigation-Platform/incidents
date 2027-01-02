@@ -2,6 +2,8 @@ apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: incidents
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: apps-incidents-ratelimit@kubernetescrd
 spec:
   rules:
     - http:

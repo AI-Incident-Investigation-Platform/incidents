@@ -9,7 +9,8 @@ import pytest
 from aiip_kit.service_auth.jwks import JwksKeys
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from src.main import app
+from src.core.di import Resources
+from src.main import app, container
 
 
 @pytest.mark.asyncio
@@ -21,8 +22,9 @@ async def test_runtime_lifespan_starts_and_stops_with_real_local_dependencies(
     monkeypatch.setattr(JwksKeys, "get", AsyncMock(return_value=key.public_key()))
     now = int(datetime.now(UTC).timestamp())
     claims = {"iss": "auth", "iat": now, "exp": now + 60}
+    user, session = uuid7(), uuid7()
     browser = jwt.encode(
-        {**claims, "aud": "aiip", "sub": str(uuid7()), "sid": str(uuid7())},
+        {**claims, "aud": "aiip", "sub": str(user), "sid": str(session)},
         key,
         algorithm="RS256",
         headers={"kid": "test"},
@@ -58,9 +60,17 @@ async def test_runtime_lifespan_starts_and_stops_with_real_local_dependencies(
                 assert (
                     await client.get(incident, headers={"Authorization": f"Bearer {browser}"})
                 ).status_code == 401
+                redis = (await container.get(Resources)).redis
+                budget = f"aiip:rate:v1:READ:user:{user}"
+                assert (
+                    await client.get(incident, headers={"Cookie": f"access_token={browser}"})
+                ).status_code == 401
+                assert not await redis.exists(budget)
+                await redis.set(f"auth:session:{session}", "1", ex=60)
                 assert (
                     await client.get(incident, headers={"Cookie": f"access_token={browser}"})
                 ).status_code == 404
+                assert await redis.hget(budget, "balance") == "99000000"
                 internal_paths = {
                     "main-ai-sink": f"/internal/v1/ai/incidents/{resource}/context",
                     "incidents": f"/internal/v1/investigations/{resource}/report",
