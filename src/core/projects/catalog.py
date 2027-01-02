@@ -3,6 +3,7 @@ from uuid import UUID
 
 import httpx
 from aiip_kit.errors import DependencyUnavailableError
+from aiip_kit.rate_limit import check_user_budget
 from pydantic import BaseModel
 
 from src.core.errors import InvalidRequestError
@@ -83,6 +84,7 @@ class ProjectsCatalog:
                 params={"page": str(page), "per_page": "100"},
                 headers=headers,
             )
+            check_user_budget(response)
             response.raise_for_status()
             parsed = EnvironmentsPage.model_validate(response.json())
             environments.update(item.id for item in parsed.items)
@@ -100,6 +102,7 @@ class ProjectsCatalog:
                 params={"page": str(page), "per_page": "100"},
                 headers=headers,
             )
+            check_user_budget(response)
             response.raise_for_status()
             parsed = ServicesPage.model_validate(response.json())
             for item in parsed.items:

@@ -6,6 +6,7 @@ from aiip_kit.errors import (
     PermissionDeniedError,
     ProjectNotFoundError,
 )
+from aiip_kit.rate_limit import BudgetError
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -21,6 +22,10 @@ log = logging.getLogger(__name__)
 
 def register_error_handlers(app: FastAPI) -> None:
     """Единая обработка ошибок HTTP API: контракт Problem без секретов."""
+
+    @app.exception_handler(BudgetError)
+    async def budget(request: Request, exc: BudgetError) -> JSONResponse:
+        return JSONResponse(exc.body(request.state.request_id), exc.status, exc.headers)
 
     @app.exception_handler(DomainNotFound)
     @app.exception_handler(ProjectNotFoundError)

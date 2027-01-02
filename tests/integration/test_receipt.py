@@ -1,5 +1,6 @@
 import os
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlparse
 from uuid import UUID, uuid7
 
@@ -90,6 +91,7 @@ async def test_receipt_key_can_only_read_its_project() -> None:
                         FakeApiTokenReader({"ok": token, "other": other_token}),
                         authenticate,
                         deployments=FakeDeployments({}),
+                        redis=Mock(eval=AsyncMock(return_value=0)),
                     )
                     view = await service.get(receipt_id, None, "ok")
                     assert view.status == "accepted"
@@ -155,6 +157,7 @@ async def test_deployment_receipt_comes_from_projects() -> None:
                         FakeApiTokenReader({"ok": token}),
                         authenticate,
                         deployments=deployments,
+                        redis=Mock(eval=AsyncMock(return_value=0)),
                     )
                     view = await service.get(receipt_id, None, "ok")
                     assert (view.kind, view.status, view.received_at) == (

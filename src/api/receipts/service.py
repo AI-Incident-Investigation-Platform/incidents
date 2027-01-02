@@ -6,6 +6,8 @@ from aiip_kit.access.checker import AccessChecker
 from aiip_kit.access.model import Principal
 from aiip_kit.api_tokens.reader import ApiTokenInfo, ApiTokenReader
 from aiip_kit.errors import NotAuthenticatedError, PermissionDeniedError
+from aiip_kit.rate_limit import Budget, spend
+from redis.asyncio import Redis
 
 from src.core.db.dto.ingest_receipt import IngestReceiptDTO
 from src.core.db.uow import UnitOfWork
@@ -23,7 +25,9 @@ class ReceiptService:
         tokens: ApiTokenReader,
         authenticate: Authenticate,
         deployments: ProjectReceipts,
+        redis: Redis,
     ) -> None:
+        self._redis = redis
         self.uow = uow
         self._access = access
         self._tokens = tokens
@@ -45,6 +49,7 @@ class ReceiptService:
                 raise NotAuthenticatedError
             if not ({"alert.ingest", "deployment.ingest"} & token.scopes):
                 raise PermissionDeniedError("ingest.receipt.read")
+            await spend(self._redis, f"project:{token.project_id}", Budget.RECEIPT)
         else:
             principal = await self._authenticate(access_token)
         receipt = await self.uow.receipts.view(receipt_id)

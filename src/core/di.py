@@ -5,17 +5,22 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
 import httpx
-from aiip_kit.access.checker import DragonflyAccessChecker
+from aiip_kit.access.checker import SESSION_PREFIX, DragonflyAccessChecker
+from aiip_kit.access.model import Principal
 from aiip_kit.access.source import HttpAclSource
 from aiip_kit.api_tokens.reader import DragonflyApiTokenReader
+from aiip_kit.errors import DependencyUnavailableError, NotAuthenticatedError
 from aiip_kit.messaging.publisher import AmqpPublisher
 from aiip_kit.messaging.topology import live_exchange
 from aiip_kit.outbox.relay import OutboxRelay, RelaySettings
+from aiip_kit.rate_limit import charge_user
 from aiip_kit.service_auth.jwks import JwksKeys
 from aiip_kit.service_auth.provider import AuthServiceTokenProvider
 from aiip_kit.service_auth.verifier import JwtServiceTokenVerifier
-from dishka import Provider, Scope, provide
+from dishka import Provider, Scope, from_context, provide
+from fastapi import Request
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -59,6 +64,7 @@ class Resources:
 
 class IncidentsProvider(Provider):
     scope = Scope.APP
+    request = from_context(Request, scope=Scope.REQUEST)
     uow = provide(UnitOfWork, scope=Scope.REQUEST)
 
     @provide(scope=Scope.REQUEST)
@@ -94,17 +100,29 @@ class IncidentsProvider(Provider):
     def keys(self, resources: Resources) -> JwksKeys:
         return JwksKeys(resources.http, f"{cfg.auth.url.rstrip('/')}/.well-known/jwks.json")
 
-    @provide
-    def browser_auth(self, keys: JwksKeys) -> BrowserAuth:
-        return BrowserAuth(JwtUserAuthenticator(keys).authenticate)
+    @provide(scope=Scope.REQUEST)
+    def browser_auth(self, keys: JwksKeys, resources: Resources, request: Request) -> BrowserAuth:
+        async def authenticate(token: str | None) -> Principal:
+            user = await JwtUserAuthenticator(keys).authenticate(token)
+            route = request.scope["route"].path
+            if route.startswith("/api/"):
+                try:
+                    if not await resources.redis.exists(f"{SESSION_PREFIX}{user.session_id}"):
+                        raise NotAuthenticatedError
+                except RedisError as exc:
+                    raise DependencyUnavailableError("dragonfly") from exc
+                await charge_user(resources.redis, user.user_id, request.method, route)
+            return user
+
+        return BrowserAuth(authenticate)
 
     @provide
-    def callback_auth(self, keys: JwksKeys) -> CallbackAuth:
-        return CallbackAuth(JwtServiceTokenVerifier(keys, "main-ai-sink"))
+    def callback_auth(self, keys: JwksKeys, resources: Resources) -> CallbackAuth:
+        return CallbackAuth(JwtServiceTokenVerifier(keys, "main-ai-sink", redis=resources.redis))
 
     @provide
-    def report_auth(self, keys: JwksKeys) -> ReportAuth:
-        return ReportAuth(JwtServiceTokenVerifier(keys, "incidents"))
+    def report_auth(self, keys: JwksKeys, resources: Resources) -> ReportAuth:
+        return ReportAuth(JwtServiceTokenVerifier(keys, "incidents", redis=resources.redis))
 
     @provide
     def service_tokens(self, resources: Resources) -> AuthServiceTokenProvider:
@@ -192,6 +210,7 @@ class IncidentsProvider(Provider):
             access,
             token_reader,
             browser_auth.authenticate,
+            redis=resources.redis,
             deployments=HttpProjectReceipts(
                 resources.http,
                 cfg.projects.url,
