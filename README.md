@@ -54,7 +54,9 @@ make up
 ```
 
 `make up` собирает и импортирует образ, обновляет Secret, выполняет Job
-миграции, затем применяет Deployment, Service и Traefik Ingress.
+миграции, затем применяет Deployment, Service, Traefik Ingress и
+ScaledObject. Для масштабирования между 1 и 2 репликами нужны KEDA,
+Prometheus и metrics-server.
 Шаги доступны отдельно как `make build`, `make secret`, `make migrate-job`,
 `make deploy`. Миграция в Job имеет отдельный жизненный цикл и не входит
 в `kustomization.yaml`. Для повторного `make migrate-job` предыдущий Job
